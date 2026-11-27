@@ -6,6 +6,9 @@ name: Образ video2sog
 on:
   push:
     branches: [main]
+    # Пересобирать только при изменении рецепта образа (правка инструкций не запускает сборку на 2 часа);
+    # вручную — кнопка «Run workflow» на странице Actions.
+    paths: [Dockerfile, .dockerignore, install.sh, video2sog.py]
   workflow_dispatch:
 
 permissions:

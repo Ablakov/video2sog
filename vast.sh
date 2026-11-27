@@ -5,7 +5,7 @@
 #   pipeline/vast.sh login                  вход с 2FA (без него Vast.ai не даёт арендовать через CLI)
 #   pipeline/vast.sh offers                 подходящие видеокарты, самые дешёвые сверху
 #   pipeline/vast.sh up [ID_ПРЕДЛОЖЕНИЯ]    арендовать (по умолчанию — самое дешёвое; платно с этого момента)
-#   pipeline/vast.sh install                установить COLMAP, gsplat, splat-transform (40–90 мин)
+#   pipeline/vast.sh install                только с VAST_IMAGE=base: установить программы (40–90 мин)
 #   pipeline/vast.sh run kv.mp4 [fast|standard] [--min-duration 8]   обработать видео
 #   pipeline/vast.sh logs [install|ИМЯ]     снова показать ход установки или обработки
 #   pipeline/vast.sh fetch ИМЯ              забрать scene.sog и report.json
@@ -22,10 +22,13 @@
 # сколько готовы потратить на тест.
 set -euo pipefail
 
-# VAST_IMAGE — готовый образ со всеми программами (собирает GitHub Actions, см. publish.sh), например
-# ghcr.io/<владелец>/video2sog:latest: тогда шаг install не нужен. Без него — чистый образ CUDA и install.sh.
+# По умолчанию — готовый образ со всеми программами (собирает GitHub Actions, см. publish.sh):
+# машина поднимается за 5–10 минут, шаг install не нужен. VAST_IMAGE=base — чистый образ CUDA
+# и установка install.sh (около часа), например чтобы проверить новые версии программ.
 BASE_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04
-IMAGE="${VAST_IMAGE:-$BASE_IMAGE}"
+READY_IMAGE=ghcr.io/ablakov/video2sog:latest
+IMAGE="${VAST_IMAGE:-$READY_IMAGE}"
+[[ "$IMAGE" == base ]] && IMAGE="$BASE_IMAGE"
 DISK_GB="${VAST_DISK_GB:-150}"
 RESULTS_DIR="${RESULTS_DIR:-$HOME/Desktop/video2sog-results}"
 # Одна видеокарта от 20 ГБ поколения Ampere и новее (RTX 30xx/40xx/50xx, A10, L4, A100…), драйвер с CUDA 12.8+, надёжный хост с прямыми портами и быстрым интернетом,
@@ -174,15 +177,15 @@ cmd_up() {
   state_set started "$(date +%s)"
   echo "  машина $id"
 
-  say 'Ждём запуска (скачивание образа CUDA — несколько минут)'
+  say 'Ждём запуска (машина скачивает образ — обычно 5–10 минут)'
   local st=''
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 240); do
     st="$(inst_json "$id" 2>/dev/null | jq_ "d.get('actual_status') or ''" 2>/dev/null || true)"
     [[ "$st" == running ]] && break
     printf '  %s\r' "${st:-loading}"
     sleep 10
   done
-  [[ "$st" == running ]] || die "Машина не запустилась за 20 минут (статус: ${st:-?}). Удалите её: pipeline/vast.sh down — и попробуйте другое предложение."
+  [[ "$st" == running ]] || die "Машина не запустилась за 40 минут (статус: ${st:-?}). Удалите её: pipeline/vast.sh down — и попробуйте другое предложение."
   read -r host port < <(ssh_addr "$id")
   state_set host "$host"
   state_set port "$port"

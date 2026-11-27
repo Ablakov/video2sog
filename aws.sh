@@ -13,6 +13,11 @@
 #   pipeline/aws.sh ssh                    зайти на машину
 #   pipeline/aws.sh down                   удалить машину, ключ и правило доступа
 #
+# Сборщик образа (без видеокарты, обычная машина на 32 ядра): те же команды с AWS_BUILDER=1 —
+#   AWS_BUILDER=1 pipeline/aws.sh up / build / logs / status / down
+# Видеокарта для сборки не нужна; лимит — на обычные машины, а не на GPU. Состояние — отдельное
+# (.aws-builder-state), поэтому сборщик и машина для обработки не мешают друг другу.
+#
 # Настройки (переменные окружения): AWS_REGION (по умолчанию — регион профиля AWS CLI, у нас ap-southeast-2), INSTANCE_TYPE (g6.2xlarge — L4 24 ГБ,
 # 8 ядер, 32 ГБ), DISK_GB (200), AUTO_TERMINATE_HOURS (4), RESULTS_DIR (~/Desktop/video2sog-results).
 #
@@ -21,16 +26,27 @@
 set -euo pipefail
 
 REGION="${AWS_REGION:-$(aws configure get region 2>/dev/null || echo ap-southeast-2)}"
-INSTANCE_TYPE="${INSTANCE_TYPE:-g6.2xlarge}"
+BUILDER="${AWS_BUILDER:-0}"
+if [[ "$BUILDER" == 1 ]]; then
+  INSTANCE_TYPE="${INSTANCE_TYPE:-c7i.8xlarge}"  # 32 ядра, 64 ГБ памяти
+else
+  INSTANCE_TYPE="${INSTANCE_TYPE:-g6.2xlarge}"
+fi
 DISK_GB="${DISK_GB:-200}"
 AUTO_TERMINATE_HOURS="${AUTO_TERMINATE_HOURS:-4}"
 RESULTS_DIR="${RESULTS_DIR:-$HOME/Desktop/video2sog-results}"
-NAME=video2sog
-AMI_PARAM=/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id
+if [[ "$BUILDER" == 1 ]]; then
+  NAME=video2sog-builder
+  AMI_PARAM=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+else
+  NAME=video2sog
+  AMI_PARAM=/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id
+fi
 SSH_USER=ubuntu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 STATE="$HERE/.aws-state"  # id машины, адрес и т. п. (в .gitignore)
+[[ "$BUILDER" == 1 ]] && STATE="$HERE/.aws-builder-state"
 KEY="$HOME/.ssh/$NAME-$REGION.pem"
 
 say() { printf '\033[1m▸ %s\033[0m\n' "$*"; }
@@ -60,8 +76,10 @@ SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o Conne
 ssh_() { ssh -i "$KEY" "${SSH_OPTS[@]}" "$SSH_USER@$(state_get ip)" "$@"; }
 scp_() { scp -i "$KEY" "${SSH_OPTS[@]}" "$@"; }
 
-# Лимит в vCPU на одновременно работающие машины G и VT (у новых аккаунтов — 0).
+# Лимит в vCPU на одновременно работающие машины G и VT (у новых аккаунтов — 0);
+# для сборщика — на обычные машины (A, C, D, H, I, M, R, T, Z).
 GPU_QUOTA_CODE=L-DB2E81BA  # «Running On-Demand G and VT instances»
+[[ "$BUILDER" == 1 ]] && GPU_QUOTA_CODE=L-1216C47A  # «Running On-Demand Standard instances»
 gpu_quota() {
   local q
   q="$(aws_ service-quotas get-service-quota --service-code ec2 --quota-code "$GPU_QUOTA_CODE" --query Quota.Value --output text 2>/dev/null \
@@ -80,12 +98,12 @@ cmd_check() {
   say "Регион: $REGION, машина: $INSTANCE_TYPE"
   local q v; q="$(gpu_quota)"; v="$(instance_vcpus)"
   if [[ -z "$q" ]]; then
-    echo '  Лимит на машины с GPU узнать не удалось — проверьте в консоли: Service Quotas → Amazon EC2 → «Running On-Demand G and VT instances».'
+    echo "  Лимит на машины ($INSTANCE_TYPE) узнать не удалось — проверьте в консоли: Service Quotas → Amazon EC2."
   elif (( q < v )); then
-    echo "  ✗ Лимит на машины с GPU: $q vCPU, а нужно $v. Запросите увеличение (pipeline/README-aws.md, шаг 3)."
+    echo "  ✗ Лимит на машины ($INSTANCE_TYPE): $q vCPU, а нужно $v. Запросите увеличение (pipeline/README-aws.md, шаг 3)."
     return 1
   else
-    echo "  ✓ Лимит на машины с GPU: $q vCPU (нужно $v)."
+    echo "  ✓ Лимит на машины ($INSTANCE_TYPE): $q vCPU (нужно $v)."
   fi
   local ami; ami="$(aws_ ssm get-parameter --name "$AMI_PARAM" --query Parameter.Value --output text)"
   local name; name="$(aws_ ec2 describe-images --image-ids "$ami" --query 'Images[0].Name' --output text)"
@@ -167,15 +185,16 @@ cmd_up() {
 
 cmd_setup() {
   say 'Проверка видеокарты, Docker и NVIDIA Container Toolkit'
-  ssh_ 'bash -s' <<'REMOTE'
+  ssh_ "BUILDER=$BUILDER bash -s" <<'REMOTE'
 set -e
-nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+[ "$BUILDER" = 1 ] || nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+[ "$BUILDER" = 1 ] && echo "  $(nproc) ядер, $(free -g | awk '/Mem/{print $2}') ГБ памяти"
 command -v rsync >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq rsync >/dev/null; }
 if ! command -v docker >/dev/null; then
   echo '  Docker не установлен — ставлю'
   sudo apt-get update -qq && sudo apt-get install -y -qq docker.io >/dev/null
 fi
-if ! command -v nvidia-ctk >/dev/null; then
+if [ "$BUILDER" != 1 ] && ! command -v nvidia-ctk >/dev/null; then
   echo '  NVIDIA Container Toolkit не установлен — ставлю (по инструкции NVIDIA)'
   curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
   curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
@@ -207,9 +226,15 @@ follow() {
 
 cmd_build() {
   say 'Копирую pipeline на машину'
-  rsync -az --delete -e "ssh -i $KEY ${SSH_OPTS[*]}" --exclude '.aws-state' --exclude '__pycache__' "$HERE/" "$SSH_USER@$(state_get ip):pipeline/"
-  say 'Сборка образа (40–90 мин)'
-  remote_bg build.log 'sudo docker build -t video2sog ~/pipeline && sudo docker run --rm --gpus all --entrypoint splat-transform video2sog --list-gpus'
+  rsync -az --delete -e "ssh -i $KEY ${SSH_OPTS[*]}" --exclude '.aws-*state' --exclude '.vast-state' --exclude '__pycache__' "$HERE/" "$SSH_USER@$(state_get ip):pipeline/"
+  if [[ "$BUILDER" == 1 ]]; then
+    # Как в GitHub Actions: архитектуры RTX 30xx/40xx, A10, L4; памяти много — компилируем шире.
+    say 'Сборка образа на сборщике (~1,5–2 ч)'
+    remote_bg build.log "sudo docker build --build-arg 'CUDA_ARCHS=8.6;8.9' --build-arg BUILD_JOBS=${BUILD_JOBS:-12} -t video2sog ~/pipeline && sudo docker images video2sog"
+  else
+    say 'Сборка образа (40–90 мин)'
+    remote_bg build.log 'sudo docker build -t video2sog ~/pipeline && sudo docker run --rm --gpus all --entrypoint splat-transform video2sog --list-gpus'
+  fi
 }
 
 cmd_run() {
