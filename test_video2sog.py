@@ -1,0 +1,213 @@
+"""Тесты логики конвейера, которая не требует видеокарты: python3 -m unittest discover pipeline"""
+import contextlib
+import math
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import video2sog as v
+
+
+def info(duration=300, fps=30, w=3840, h=2160, hdr=False):
+    return v.VideoInfo(duration, fps, w, h, hdr)
+
+
+class ProbeTest(unittest.TestCase):
+    def test_parse(self):
+        data = {
+            'streams': [{'codec_type': 'video', 'width': 1920, 'height': 1080, 'avg_frame_rate': '30000/1001', 'color_transfer': 'arib-std-b67'}],
+            'format': {'duration': '245.3'},
+        }
+        i = v.parse_probe(data)
+        self.assertAlmostEqual(i.fps, 29.97, places=2)
+        self.assertEqual((i.width, i.height, i.duration, i.hdr), (1920, 1080, 245.3, True))
+
+    def test_no_video(self):
+        with self.assertRaises(v.BadVideo):
+            v.parse_probe({'streams': [{'codec_type': 'audio'}], 'format': {}})
+
+    def test_check(self):
+        with self.assertRaisesRegex(v.BadVideo, 'короткое'):
+            v.check_video(info(duration=10))
+        with self.assertRaisesRegex(v.BadVideo, 'разрешение'):
+            v.check_video(info(w=640, h=360))
+        self.assertEqual(v.check_video(info()), [])
+        warnings = v.check_video(info(duration=20 * 60, hdr=True))
+        self.assertEqual(len(warnings), 2)
+        # Короткий тестовый клип: разрешён явно, но с предупреждением.
+        short = v.check_video(info(duration=15), min_duration=8)
+        self.assertEqual(len(short), 1)
+        self.assertIn('короткое', short[0])
+
+
+class FramesTest(unittest.TestCase):
+    def test_candidate_fps(self):
+        # 300 кадров из 5 минут ×3 — 3 кадра в секунду.
+        self.assertEqual(v.candidate_fps(info(duration=300), 300), 3.0)
+        # Не чаще, чем в самом видео.
+        self.assertEqual(v.candidate_fps(info(duration=30, fps=24), 300), 24)
+
+    def test_pick_sharpest_even_in_time(self):
+        scores = [1, 9, 2, 3, 8, 1, 7, 2, 1]
+        self.assertEqual(v.pick_sharpest(scores, 3), [1, 4, 6])
+        self.assertEqual(v.pick_sharpest(scores, 20), list(range(9)))
+        self.assertEqual(v.pick_sharpest([], 3), [])
+        picked = v.pick_sharpest([float(i % 7) for i in range(1000)], 300)
+        self.assertEqual(len(picked), 300)
+        self.assertEqual(picked, sorted(picked))  # порядок по времени сохраняется
+
+    def test_blurry_share(self):
+        self.assertEqual(v.blurry_share([10, 100, 20, 200], threshold=40), 0.5)
+
+
+class ColmapTest(unittest.TestCase):
+    def test_count_images(self):
+        text = '# Image list\n# two lines per image\n1 1 0 0 0 0 0 0 1 a.jpg\n10 20 -1\n2 1 0 0 0 0 0 0 1 b.jpg\n\n3 1 0 0 0 0 0 0 1 c.jpg\n1 2 3\n'
+        self.assertEqual(v.count_images_txt(text), 3)
+        # Последний кадр без точек: пустая вторая строка в конце файла.
+        self.assertEqual(v.count_images_txt('1 a.jpg\n1 2 3\n2 b.jpg\n\n'), 2)
+        self.assertEqual(v.count_images_txt('# пусто\n'), 0)
+
+    def test_count_points(self):
+        self.assertEqual(v.count_points_txt('# 3D points\n1 0 0 0 255 0 0 0.5 1 0\n2 1 1 1 0 0 0 0.3 2 5\n'), 2)
+
+    def test_choose_and_judge(self):
+        a = v.ModelStats(Path('0'), 110, 30_000)
+        b = v.ModelStats(Path('1'), 260, 80_000)
+        self.assertIs(v.choose_model([a, b]), b)
+        self.assertIsNone(v.choose_model([]))
+
+        ok = v.judge_reconstruction(300, b, 1)
+        self.assertTrue(ok.ok)
+        self.assertEqual(ok.warnings, [])
+
+        partial = v.judge_reconstruction(300, v.ModelStats(Path('0'), 160, 40_000), 2)
+        self.assertTrue(partial.ok)
+        self.assertEqual(len(partial.warnings), 2)  # дыры и распад на части
+
+        bad = v.judge_reconstruction(300, a, 3)
+        self.assertFalse(bad.ok)
+        self.assertIn('110 кадров из 300', bad.error)
+        self.assertFalse(v.judge_reconstruction(300, None, 0).ok)
+        self.assertFalse(v.judge_reconstruction(300, v.ModelStats(Path('0'), 290, 500), 1).ok)  # мало точек
+
+
+class CommandsTest(unittest.TestCase):
+    def test_export_rotates_for_viewer(self):
+        cmd = v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=True)
+        self.assertEqual(cmd[cmd.index('-r') + 1], '-90,0,0')
+        self.assertNotIn('cpu', cmd)
+        self.assertIn('cpu', v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=False))
+
+    def test_colmap_loop_detection_only_with_vocab(self):
+        with_vocab = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'global', True, '/v.bin')
+        self.assertEqual([c[1] for c in with_vocab], ['feature_extractor', 'sequential_matcher', 'global_mapper'])
+        self.assertIn('--SequentialMatching.loop_detection', with_vocab[1])
+        without = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'incremental', False, None)
+        self.assertNotIn('--SequentialMatching.loop_detection', without[1])
+        self.assertEqual(without[2][1], 'mapper')
+        self.assertIn('0', without[0])  # use_gpu 0
+
+    def test_train_uses_all_frames(self):
+        cmd = v.train_cmd(Path('d'), Path('r'), v.PRESETS['fast'])
+        self.assertEqual(cmd[2], 'mcmc')
+        self.assertEqual(cmd[cmd.index('--max_steps') + 1], '7000')
+        self.assertEqual(cmd[cmd.index('--ply_steps') + 1], '7000')
+        self.assertIn('--save_ply', cmd)
+
+
+class DryRunTest(unittest.TestCase):
+    def test_dry_run_writes_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = v.main(['kv.mp4', '--out', tmp, '--preset', 'fast', '--dry-run'])
+            self.assertEqual(code, 0)
+            report = json.loads((Path(tmp) / 'report.json').read_text(encoding='utf-8'))
+            self.assertEqual(report['status'], 'ok')
+            log = out.getvalue()
+            for step in ('ffmpeg', 'feature_extractor', 'global_mapper', 'mcmc', '-90,0,0'):
+                self.assertIn(step, log)
+
+    def test_bad_video_report_has_tips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = v.check_video
+            v.check_video = lambda i, *a: (_ for _ in ()).throw(v.BadVideo('Видео слишком короткое'))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = v.main(['kv.mp4', '--out', tmp, '--dry-run'])
+            finally:
+                v.check_video = orig
+            self.assertEqual(code, 2)
+            report = json.loads((Path(tmp) / 'report.json').read_text(encoding='utf-8'))
+            self.assertEqual(report['status'], 'bad_video')
+            self.assertTrue(report['tips'])
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class AlignmentTest(unittest.TestCase):
+    @staticmethod
+    def rx(a):
+        a = math.radians(a); c, s = math.cos(a), math.sin(a)
+        return [[1, 0, 0], [0, c, -s], [0, s, c]]
+
+    @staticmethod
+    def ry(a):
+        a = math.radians(a); c, s = math.cos(a), math.sin(a)
+        return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+
+    @staticmethod
+    def rz(a):
+        a = math.radians(a); c, s = math.cos(a), math.sin(a)
+        return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+
+    def close(self, a, b, places=6):
+        for x, y in zip(sum(a, []) if isinstance(a[0], list) else a, sum(b, []) if isinstance(b[0], list) else b):
+            self.assertAlmostEqual(x, y, places=places)
+
+    def test_rotation_between(self):
+        for a, b in [([0, 0, 1], [0, -1, 0]), ([0.1, -0.44, -0.9], [0, -1, 0]), ([0, 1, 0], [0, -1, 0])]:
+            r = v.rotation_between(a, b)
+            self.close(v.mat_vec(r, v._norm(a)), v._norm(b))
+            self.close(v.mat_mul(r, [list(c) for c in zip(*r)]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]])  # ортогональна
+
+    def test_euler_matches_splat_transform_order(self):
+        # Порядок установлен опытом: -r a,b,c = Rz(c)·Ry(−b)·Rx(−a); проверяем обратную задачу.
+        r = v.rotation_between([0.2, -0.5, -0.84], [0, -1, 0])
+        a, b, c = v.euler_for_splat_transform(r)
+        self.close(v.mat_mul(self.rz(c), v.mat_mul(self.ry(-b), self.rx(-a))), r)
+        # Прежний фиксированный поворот: z вверх → −y файла.
+        self.close(v.euler_for_splat_transform(v.rotation_between([0, 0, 1], [0, -1, 0])), (-90.0, 0.0, 0.0))
+
+    def test_alignment_upright_camera(self):
+        # Камера в мире gsplat с осью z вверх: смотрит вдоль +x, «вниз» камеры (y) = −z мира.
+        cam = [[0, 0, 1, 2.0], [-1, 0, 0, 3.0], [0, -1, 0, 1.5]]
+        r, pos, target = v.alignment([cam, cam])
+        self.close(v.mat_vec(r, [0, 0, 1]), [0, -1, 0])      # верх мира → −y файла
+        self.close(pos, [-2.0, 1.5, 3.0])                    # просмотрщик: высота камеры — по y
+        self.close([t - p for t, p in zip(target, pos)], [-1, 0, 0])  # взгляд горизонтальный
+        self.assertTrue(v.start_comment(pos, target).startswith('video2sog_start -2.00000 1.50000 3.00000'))
+
+    def test_alignment_upside_down_scene(self):
+        # Как на проходе по кухне: gsplat ошибся, верх камер смотрит в −z и наклонён.
+        up = v._norm([0.0, -0.44, -0.9])
+        y = [-c for c in up]
+        x = v._norm(v._cross(y, [1, 0, 0]))
+        z = v._cross(x, y)
+        cam = [[x[i], y[i], z[i], 0.0] for i in range(3)]
+        r, _, _ = v.alignment([cam])
+        viewer_up = v.mat_vec(v.FILE_TO_VIEWER, v.mat_vec(r, up))
+        self.close(viewer_up, [0, 1, 0])
+
+    def test_ply_comment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / 'a.ply', Path(tmp) / 'b.ply'
+            src.write_bytes(b'ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nend_header\n\x00\x00\x80\x3f')
+            v.ply_with_comment(src, dst, 'video2sog_start 1 2 3 4 5 6')
+            data = dst.read_bytes()
+            self.assertTrue(data.startswith(b'ply\nformat binary_little_endian 1.0\ncomment video2sog_start 1 2 3 4 5 6\nelement vertex 1'))
+            self.assertTrue(data.endswith(b'\x00\x00\x80\x3f'))

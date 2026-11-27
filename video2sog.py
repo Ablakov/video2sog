@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""
+Видео квартиры → фотореалистичная сцена SOG для вкладки «Фотореалистичный тур».
+
+Цепочка (все инструменты открытые, лицензии допускают коммерческое использование):
+  1. ffprobe/ffmpeg — проверка видео и кадры-кандидаты;
+  2. OpenCV — из кандидатов берём самые резкие, равномерно по времени;
+  3. COLMAP 4 (BSD) — признаки, сопоставление соседних кадров, глобальная реконструкция (GLOMAP);
+  4. проверка качества: сколько кадров удалось привязать — если мало, понятная причина и советы;
+  5. gsplat (Apache 2.0), examples/simple_trainer.py — обучение сцены → PLY;
+  6. splat-transform (MIT) — поворот под просмотрщик, чистка, сжатие в SOG.
+
+Результат: <out>/scene.sog и <out>/report.json (статус, предупреждения, время этапов).
+Коды выхода: 0 — готово (возможно, с предупреждениями); 2 — видео не подходит
+(в отчёте причина и советы); 1 — сбой инструмента (подробности в <work>/logs).
+
+Модуль без сторонних зависимостей: OpenCV импортируется только на шаге отбора кадров,
+поэтому логику можно проверять тестами на любом компьютере (python3 -m unittest).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# ---------------------------------------------------------------- настройки
+
+
+@dataclass(frozen=True)
+class Preset:
+    frames: int  # сколько кадров отдаём в реконструкцию
+    long_side: int  # длинная сторона кадра, px
+    steps: int  # шагов обучения
+    cap: int  # предел числа гауссиан (стратегия MCMC)
+
+
+PRESETS = {
+    # Проверка цепочки и черновой результат: ~10–15 мин на RTX 4090 / A10.
+    'fast': Preset(frames=200, long_side=1280, steps=7_000, cap=500_000),
+    # Качество для показа: ~40–60 мин.
+    'standard': Preset(frames=300, long_side=1600, steps=30_000, cap=1_500_000),
+}
+
+TOOLS = {
+    'ffmpeg': os.environ.get('FFMPEG', 'ffmpeg'),
+    'ffprobe': os.environ.get('FFPROBE', 'ffprobe'),
+    'colmap': os.environ.get('COLMAP', 'colmap'),
+    'trainer': os.environ.get('GSPLAT_TRAINER', '/opt/gsplat/examples/simple_trainer.py'),
+    'splat_transform': os.environ.get('SPLAT_TRANSFORM', 'splat-transform'),
+    'vocab_tree': os.environ.get('COLMAP_VOCAB_TREE', '/opt/colmap/vocab_tree.bin'),
+}
+
+MIN_DURATION_S = 20
+LONG_DURATION_S = 15 * 60
+# Доля привязанных кадров: ниже FAIL — результат будет непригоден, ниже WARN — с дырами.
+REGISTERED_FAIL = 0.4
+REGISTERED_WARN = 0.7
+MIN_POINTS = 2_000
+# Дисперсия лапласиана (кадр 640 px по длинной стороне) ниже этого — кадр смазан.
+BLUR_THRESHOLD = 40.0
+BLURRY_WARN_SHARE = 0.25
+
+TIPS = [
+    'Снимайте медленно и плавно, без резких поворотов; при хорошем ровном свете.',
+    'Каждую комнату обойдите по периметру, камера смотрит внутрь комнаты; второй проход — из центра комнаты к стенам.',
+    'Снимайте на двух высотах: на уровне груди и выше головы с наклоном вниз.',
+    'Переходы между комнатами снимайте не останавливая запись — так комнаты свяжутся в одну сцену.',
+    'Избегайте кадров, где в объективе только белая стена, зеркало или окно.',
+    'Если в телефоне можно, выключите стабилизацию видео и HDR.',
+]
+
+
+class BadVideo(Exception):
+    """Видео не подходит — сообщение для человека, по-русски."""
+
+
+class ToolError(Exception):
+    """Сбой внешней программы."""
+
+
+# ---------------------------------------------------------------- чистые функции (покрыты тестами)
+
+
+@dataclass
+class VideoInfo:
+    duration: float
+    fps: float
+    width: int
+    height: int
+    hdr: bool
+
+
+def parse_probe(data: dict) -> VideoInfo:
+    """Ответ ffprobe (JSON) → параметры видео. Поворот телефона учитывает ffmpeg при извлечении."""
+    streams = [s for s in data.get('streams', []) if s.get('codec_type', 'video') == 'video']
+    if not streams:
+        raise BadVideo('В файле нет видеодорожки.')
+    s = streams[0]
+    num, _, den = str(s.get('avg_frame_rate') or s.get('r_frame_rate') or '0/1').partition('/')
+    fps = float(num) / float(den or 1) if float(den or 1) else 0.0
+    duration = float(data.get('format', {}).get('duration') or s.get('duration') or 0)
+    transfer = str(s.get('color_transfer', ''))
+    return VideoInfo(
+        duration=duration,
+        fps=fps,
+        width=int(s.get('width', 0)),
+        height=int(s.get('height', 0)),
+        hdr=transfer in ('smpte2084', 'arib-std-b67'),
+    )
+
+
+def check_video(v: VideoInfo, min_duration: float = MIN_DURATION_S) -> list[str]:
+    """Проверка до обработки. Непригодное — BadVideo; сомнительное — предупреждения."""
+    if v.duration < min_duration:
+        raise BadVideo(f'Видео слишком короткое ({v.duration:.0f} с). Для квартиры нужно 3–8 минут, для одной комнаты — от 30 секунд.')
+    if min(v.width, v.height) < 480:
+        raise BadVideo(f'Слишком низкое разрешение ({v.width}×{v.height}). Нужно хотя бы 1080p.')
+    warnings = []
+    if v.duration < MIN_DURATION_S:
+        warnings.append(f'Видео короткое ({v.duration:.0f} с): получится фрагмент, смотреть его хорошо только с ракурсов, близких к пути камеры.')
+    if v.duration > LONG_DURATION_S:
+        warnings.append(f'Видео длинное ({v.duration / 60:.0f} мин): кадры возьмём реже, мелкие детали могут потеряться.')
+    if v.hdr:
+        warnings.append('Видео снято в HDR: цвета в сцене могут получиться блёклыми. Для следующей съёмки выключите HDR.')
+    if min(v.width, v.height) < 720:
+        warnings.append('Разрешение ниже 720p: сцена будет размытой.')
+    return warnings
+
+
+def candidate_fps(v: VideoInfo, frames: int, oversample: int = 3) -> float:
+    """Частота кадров-кандидатов: втрое больше нужного, чтобы было из чего выбирать резкие."""
+    want = frames * oversample / max(v.duration, 1e-6)
+    return round(min(v.fps or want, max(want, 0.2)), 3)
+
+
+def pick_sharpest(scores: list[float], n: int) -> list[int]:
+    """
+    Отбор кадров: делим ряд кандидатов на n равных окон по времени и в каждом берём самый
+    резкий. Так кадры идут равномерно по всему обходу (важно для сопоставления соседних)
+    и при этом пропускаются смазанные.
+    """
+    if n <= 0 or not scores:
+        return []
+    if n >= len(scores):
+        return list(range(len(scores)))
+    picked = []
+    for w in range(n):
+        a = w * len(scores) // n
+        b = max(a + 1, (w + 1) * len(scores) // n)
+        picked.append(max(range(a, b), key=lambda i: scores[i]))
+    return picked
+
+
+def blurry_share(scores: list[float], threshold: float = BLUR_THRESHOLD) -> float:
+    return sum(1 for s in scores if s < threshold) / len(scores) if scores else 0.0
+
+
+@dataclass
+class ModelStats:
+    path: Path
+    images: int
+    points: int
+
+
+def count_images_txt(text: str) -> int:
+    """images.txt COLMAP: на каждый кадр две строки (вторая — точки, бывает пустой)."""
+    lines = [l for l in text.splitlines() if not l.startswith('#')]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return (len(lines) + 1) // 2
+
+
+def count_points_txt(text: str) -> int:
+    return sum(1 for l in text.splitlines() if l.strip() and not l.startswith('#'))
+
+
+def choose_model(models: list[ModelStats]) -> ModelStats | None:
+    """Если сцена распалась на части — берём часть с наибольшим числом кадров."""
+    return max(models, key=lambda m: (m.images, m.points), default=None)
+
+
+@dataclass
+class Verdict:
+    ok: bool
+    ratio: float
+    warnings: list[str] = field(default_factory=list)
+    error: str = ''
+
+
+def judge_reconstruction(selected: int, model: ModelStats | None, parts: int) -> Verdict:
+    """Хватит ли привязанных кадров, чтобы обучать сцену."""
+    if not model or selected == 0:
+        return Verdict(False, 0.0, error='Не удалось восстановить, откуда снят каждый кадр: на видео слишком мало общих деталей между кадрами.')
+    ratio = model.images / selected
+    if ratio < REGISTERED_FAIL or model.points < MIN_POINTS:
+        return Verdict(
+            False,
+            ratio,
+            error=f'Привязать удалось только {model.images} кадров из {selected} ({ratio:.0%}). '
+            'Обычно так бывает при быстрой съёмке, смазанных кадрах, голых белых стенах или когда камера долго смотрит в окно.',
+        )
+    warnings = []
+    if ratio < REGISTERED_WARN:
+        warnings.append(f'Привязано {model.images} кадров из {selected} ({ratio:.0%}): в сцене могут быть дыры и размытые участки.')
+    if parts > 1:
+        warnings.append(f'Съёмка распалась на {parts} несвязанные части; в сцену вошла самая большая. Снимайте переходы между комнатами без остановки.')
+    return Verdict(True, ratio, warnings)
+
+
+# ---------------------------------------------------------------- команды внешних программ
+
+
+def extract_cmd(video: Path, out_dir: Path, fps: float, long_side: int) -> list[str]:
+    # Длинная сторона не больше long_side, обе стороны чётные; поворот телефона ffmpeg применяет сам.
+    scale = f"scale='if(gte(iw,ih),min({long_side},iw),-2)':'if(gte(iw,ih),-2,min({long_side},ih))'"
+    return [TOOLS['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-y', '-i', str(video),
+            '-vf', f'fps={fps},{scale}', '-q:v', '2', str(out_dir / '%06d.jpg')]
+
+
+def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vocab_tree: str | None) -> list[list[str]]:
+    c = TOOLS['colmap']
+    g = '1' if gpu else '0'
+    match = [c, 'sequential_matcher', '--database_path', str(db),
+             '--FeatureMatching.use_gpu', g, '--SequentialMatching.overlap', '15',
+             '--SequentialMatching.quadratic_overlap', '1']
+    if vocab_tree:
+        # Поиск петель: вернулись в уже снятую комнату — кадры свяжутся, даже если далеко во времени.
+        match += ['--SequentialMatching.loop_detection', '1', '--SequentialMatching.vocab_tree_path', vocab_tree]
+    mapper_cmd = ([c, 'global_mapper', '--database_path', str(db), '--image_path', str(images), '--output_path', str(sparse)]
+                  if mapper == 'global' else
+                  [c, 'mapper', '--database_path', str(db), '--image_path', str(images), '--output_path', str(sparse)])
+    return [
+        # Одна камера на всё видео; OPENCV учитывает искажения объектива телефона.
+        [c, 'feature_extractor', '--database_path', str(db), '--image_path', str(images),
+         '--ImageReader.single_camera', '1', '--ImageReader.camera_model', 'OPENCV',
+         '--FeatureExtraction.use_gpu', g],
+        match,
+        mapper_cmd,
+    ]
+
+
+def train_cmd(data: Path, result: Path, p: Preset) -> list[str]:
+    return [sys.executable, TOOLS['trainer'], 'mcmc',
+            '--disable_viewer',
+            '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
+            '--max_steps', str(p.steps), '--save_ply', '--ply_steps', str(p.steps),
+            '--save_steps', str(p.steps),
+            '--eval_steps', '-1',
+            # Отложенных кадров для оценки не нужно: учимся на всех (кроме первого).
+            '--test_every', '1000000',
+            '--strategy.cap-max', str(p.cap)]
+
+
+# ---------------------------------------------------------------- ориентация и стартовый вид
+#
+# gsplat обучает сцену в «нормализованных» координатах: сначала выравнивает «вверх» по камерам,
+# потом поворачивает по главным осям облака точек и угадывает, где пол. На проходе камеры в одну
+# сторону эта догадка ошибается (сцена выходит перевёрнутой и наклонённой). Поэтому «вверх» берём
+# из самих камер: телефон держат вертикально, среднее «вверх» камер — настоящий верх.
+#
+# Системы координат: gsplat (камеры OpenCV: x вправо, y вниз, z вперёд) → файл SOG (ось y вниз,
+# как у исходного 3DGS) → просмотрщик PlayCanvas (поворачивает файл на 180° вокруг z: (x, y, z) → (−x, −y, z)).
+
+Mat = list[list[float]]
+Vec = list[float]
+FILE_UP = [0.0, -1.0, 0.0]  # «вверх» в файле
+FILE_TO_VIEWER = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]]
+START_COMMENT = 'video2sog_start'
+
+
+def _dot(a: Vec, b: Vec) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _norm(a: Vec) -> Vec:
+    n = math.sqrt(_dot(a, a)) or 1.0
+    return [x / n for x in a]
+
+
+def _cross(a: Vec, b: Vec) -> Vec:
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def mat_vec(m: Mat, v: Vec) -> Vec:
+    return [_dot(row, v) for row in m]
+
+
+def mat_mul(a: Mat, b: Mat) -> Mat:
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def rotation_between(a: Vec, b: Vec) -> Mat:
+    """Кратчайший поворот, переводящий направление a в b (формула Родрига)."""
+    a, b = _norm(a), _norm(b)
+    v = _cross(a, b)
+    c = _dot(a, b)
+    if c < -1 + 1e-9:  # противоположные: поворот на 180° вокруг любой оси, перпендикулярной a
+        axis = _norm(_cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0]))
+        return [[2 * axis[i] * axis[j] - (1.0 if i == j else 0.0) for j in range(3)] for i in range(3)]
+    k = [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
+    k2 = mat_mul(k, k)
+    f = 1 / (1 + c)
+    return [[(1.0 if i == j else 0.0) + k[i][j] + k2[i][j] * f for j in range(3)] for i in range(3)]
+
+
+def euler_for_splat_transform(r: Mat) -> tuple[float, float, float]:
+    """
+    Углы для «splat-transform -r a,b,c», дающие поворот r. Порядок проверен опытом на
+    splat-transform 3.12: -r a,b,c = Rz(c)·Ry(−b)·Rx(−a).
+    """
+    beta = -math.asin(max(-1.0, min(1.0, r[2][0])))
+    alpha = math.atan2(r[2][1], r[2][2])
+    gamma = math.atan2(r[1][0], r[0][0])
+    return (-math.degrees(alpha), -math.degrees(beta), math.degrees(gamma))
+
+
+def alignment(cam_to_world: list[Mat]) -> tuple[Mat, Vec, Vec]:
+    """
+    По камерам gsplat (матрицы 4×4 или 3×4 «камера → мир», OpenCV) — поворот gsplat → файл
+    и стартовый вид в системе просмотрщика: положение первой камеры и точка, куда она смотрит.
+    """
+    ups = [[-m[i][1] for i in range(3)] for m in cam_to_world]  # −y камеры — «вверх»
+    up = _norm([sum(u[i] for u in ups) / len(ups) for i in range(3)])
+    r = rotation_between(up, FILE_UP)
+    to_viewer = mat_mul(FILE_TO_VIEWER, r)
+    first = cam_to_world[0]
+    pos = mat_vec(to_viewer, [first[i][3] for i in range(3)])
+    fwd = mat_vec(to_viewer, [first[i][2] for i in range(3)])
+    return r, pos, [p + f for p, f in zip(pos, fwd)]
+
+
+def start_comment(pos: Vec, target: Vec) -> str:
+    return START_COMMENT + ' ' + ' '.join(f'{x:.5f}' for x in [*pos, *target])
+
+
+def ply_with_comment(src: Path, dst: Path, comment: str) -> None:
+    """Копия PLY с дополнительной строкой comment в заголовке (splat-transform переносит её в SOG)."""
+    with open(src, 'rb') as f, open(dst, 'wb') as out:
+        first = f.readline()
+        if not first.startswith(b'ply'):
+            raise ToolError(f'{src} — не PLY')
+        out.write(first)
+        line = f.readline()
+        out.write(line)  # format …
+        out.write(f'comment {comment}\n'.encode('ascii'))
+        shutil.copyfileobj(f, out, 16 * 1024 * 1024)
+
+
+def camera_poses(data_dir: Path) -> list[Mat]:
+    """Камеры в нормализованных координатах — тем же кодом gsplat, что при обучении."""
+    sys.path.insert(0, str(Path(TOOLS['trainer']).parent))
+    from datasets.colmap import Parser  # пример gsplat; есть только на сервере
+
+    p = Parser(data_dir=str(data_dir), factor=1, normalize=True, test_every=1_000_000)
+    return [m.tolist() for m in p.camtoworlds]
+
+
+def export_cmd(ply: Path, sog: Path, gpu_adapter: bool, euler: tuple[float, float, float] = (-90.0, 0.0, 0.0)) -> list[str]:
+    # По умолчанию (камер нет) — поворот на −90° вокруг x: «вверх» gsplat (z) переходит в −y файла.
+    cmd = [TOOLS['splat_transform'], '-w']
+    if not gpu_adapter:
+        cmd += ['-g', 'cpu']
+    return cmd + [str(ply), '-r', ','.join(_angle(a) for a in euler), '-N', str(sog)]
+
+
+def _angle(a: float) -> str:
+    """Угол для командной строки: 4 знака, без хвостовых нулей и без «-0»."""
+    s = f'{a:.4f}'.rstrip('0').rstrip('.')
+    return '0' if s in ('-0', '') else s
+
+
+# ---------------------------------------------------------------- выполнение
+
+
+class Runner:
+    def __init__(self, work: Path, dry_run: bool):
+        self.work = work
+        self.dry_run = dry_run
+        self.logs = work / 'logs'
+        self.logs.mkdir(parents=True, exist_ok=True)
+
+    def run(self, cmd: list[str], log_name: str, capture: bool = False) -> str:
+        print('  $ ' + ' '.join(cmd), flush=True)
+        if self.dry_run:
+            return ''
+        log = self.logs / f'{log_name}.log'
+        with open(log, 'a', encoding='utf-8') as f:
+            f.write('$ ' + ' '.join(cmd) + '\n')
+            f.flush()
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE if capture else f, stderr=f, text=True)
+        if proc.returncode != 0:
+            tail = log.read_text(encoding='utf-8', errors='replace').splitlines()[-15:]
+            raise ToolError(f'{Path(cmd[0]).name} завершился с кодом {proc.returncode}. Конец журнала {log}:\n' + '\n'.join(tail))
+        return proc.stdout if capture else ''
+
+
+def done(work: Path, stage: str) -> bool:
+    return (work / f'.done-{stage}').exists()
+
+
+def mark(work: Path, stage: str) -> None:
+    (work / f'.done-{stage}').touch()
+
+
+def sharpness(path: Path) -> float:
+    import cv2  # есть в контейнере (зависимость примеров gsplat)
+
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return 0.0
+    h, w = img.shape
+    k = 640 / max(h, w)
+    if k < 1:
+        img = cv2.resize(img, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(img, cv2.CV_64F).var())
+
+
+def model_stats(r: Runner, model_dir: Path) -> ModelStats:
+    txt = r.work / 'colmap' / 'txt' / model_dir.name
+    txt.mkdir(parents=True, exist_ok=True)
+    r.run([TOOLS['colmap'], 'model_converter', '--input_path', str(model_dir), '--output_path', str(txt), '--output_type', 'TXT'], 'colmap')
+    return ModelStats(
+        model_dir,
+        count_images_txt((txt / 'images.txt').read_text(encoding='utf-8')),
+        count_points_txt((txt / 'points3D.txt').read_text(encoding='utf-8')),
+    )
+
+
+def find_models(sparse: Path) -> list[Path]:
+    if (sparse / 'cameras.bin').exists():
+        return [sparse]
+    return sorted(p for p in sparse.iterdir() if p.is_dir() and (p / 'cameras.bin').exists())
+
+
+def splat_gpu_available() -> bool:
+    """Видит ли splat-transform видеокарту (WebGPU через Vulkan). Без неё сжатие в разы медленнее."""
+    try:
+        out = subprocess.run([TOOLS['splat_transform'], '--list-gpus'], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    text = (out.stdout + out.stderr).lower()
+    return out.returncode == 0 and any(k in text for k in ('nvidia', 'geforce', 'tesla', 'rtx', 'radeon', 'apple'))
+
+
+def process(args: argparse.Namespace) -> dict:
+    preset = PRESETS[args.preset]
+    if args.frames:
+        preset = Preset(args.frames, preset.long_side, preset.steps, preset.cap)
+    video = Path(args.video).resolve()
+    out = Path(args.out).resolve()
+    work = Path(args.work).resolve() if args.work else out / 'work'
+    out.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+    r = Runner(work, args.dry_run)
+    report: dict = {'video': video.name, 'preset': args.preset, 'frames': preset.frames, 'stages': {}, 'warnings': []}
+
+    def stage(name: str, title: str):
+        print(f'\n▸ {title}', flush=True)
+        return time.monotonic()
+
+    def finish(name: str, t0: float) -> None:
+        report['stages'][name] = round(time.monotonic() - t0, 1)
+        if not args.dry_run:
+            mark(work, name)
+
+    # 1. Проверка видео
+    t0 = stage('probe', 'Проверка видео')
+    if args.dry_run:
+        info = VideoInfo(300, 30, 3840, 2160, False)
+    else:
+        raw = r.run([TOOLS['ffprobe'], '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '-select_streams', 'v:0', str(video)], 'probe', capture=True)
+        info = parse_probe(json.loads(raw))
+    report['video_info'] = info.__dict__
+    report['warnings'] += check_video(info, args.min_duration)
+    finish('probe', t0)
+
+    # 2. Кадры-кандидаты и отбор резких
+    cand = work / 'candidates'
+    images = work / 'images'
+    if not done(work, 'frames'):
+        t0 = stage('frames', 'Кадры из видео')
+        for d in (cand, images):
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir(parents=True)
+        r.run(extract_cmd(video, cand, candidate_fps(info, preset.frames), preset.long_side), 'ffmpeg')
+        if not args.dry_run:
+            files = sorted(cand.glob('*.jpg'))
+            scores = [sharpness(f) for f in files]
+            picked = pick_sharpest(scores, preset.frames)
+            for k, i in enumerate(picked):
+                shutil.copy2(files[i], images / f'{k + 1:06d}.jpg')  # имена по порядку — для сопоставления соседних
+            share = blurry_share([scores[i] for i in picked])
+            report['blurry_share'] = round(share, 3)
+            if share > BLURRY_WARN_SHARE:
+                report['warnings'].append(f'Смазано {share:.0%} отобранных кадров: снимайте медленнее и при лучшем свете.')
+            if not args.keep_work:
+                shutil.rmtree(cand, ignore_errors=True)
+        finish('frames', t0)
+    selected = len(list(images.glob('*.jpg'))) if not args.dry_run else preset.frames
+    report['selected_frames'] = selected
+
+    # 3. Положения камер (COLMAP)
+    cdir = work / 'colmap'
+    sparse = cdir / 'sparse'
+    if not done(work, 'colmap'):
+        t0 = stage('colmap', 'Положения камер (COLMAP)')
+        shutil.rmtree(cdir, ignore_errors=True)
+        sparse.mkdir(parents=True)
+        vocab = TOOLS['vocab_tree'] if Path(TOOLS['vocab_tree']).exists() or args.dry_run else None
+        if not vocab:
+            report['warnings'].append('Словарь для поиска петель не найден: кадры свяжутся только с соседними по времени.')
+        for cmd in colmap_cmds(cdir / 'database.db', images, sparse, args.mapper, not args.cpu_colmap, vocab):
+            r.run(cmd, 'colmap')
+        finish('colmap', t0)
+
+    # 4. Проверка качества
+    t0 = stage('check', 'Проверка качества реконструкции')
+    if args.dry_run:
+        model = ModelStats(sparse / '0', selected, 50_000)
+        parts = 1
+    else:
+        models = [model_stats(r, m) for m in find_models(sparse)]
+        model = choose_model(models)
+        parts = len(models)
+    verdict = judge_reconstruction(selected, model, parts)
+    report['registered_frames'] = model.images if model else 0
+    report['registered_ratio'] = round(verdict.ratio, 3)
+    report['sparse_points'] = model.points if model else 0
+    report['warnings'] += verdict.warnings
+    report['stages']['check'] = round(time.monotonic() - t0, 1)
+    if not verdict.ok:
+        raise BadVideo(verdict.error)
+    print(f'  привязано кадров: {report["registered_frames"]} из {selected} ({verdict.ratio:.0%}), точек: {report["sparse_points"]}')
+
+    # 5. Обучение (gsplat)
+    data = work / 'data'
+    result = work / 'train'
+    if not done(work, 'train'):
+        t0 = stage('train', f'Обучение сцены (gsplat, {preset.steps} шагов)')
+        shutil.rmtree(data, ignore_errors=True)
+        (data / 'sparse').mkdir(parents=True)
+        if not args.dry_run:
+            (data / 'images').symlink_to(images, target_is_directory=True)
+            shutil.copytree(model.path, data / 'sparse' / '0')
+        r.run(train_cmd(data, result, preset), 'train')
+        finish('train', t0)
+
+    # 6. Сжатие в SOG
+    t0 = stage('export', 'Сжатие в SOG (splat-transform)')
+    plys = sorted((result / 'ply').glob('*.ply'), key=lambda p: p.stat().st_mtime) if not args.dry_run else [result / 'ply' / 'point_cloud.ply']
+    if not plys:
+        raise ToolError(f'Обучение не сохранило PLY в {result / "ply"}')
+    gpu = args.dry_run or splat_gpu_available()
+    if not gpu:
+        report['warnings'].append('splat-transform не видит видеокарту (нужен Vulkan) — сжатие идёт на процессоре, это в 5–10 раз дольше.')
+    sog = out / 'scene.sog'
+    ply, euler = plys[-1], (-90.0, 0.0, 0.0)
+    if not args.dry_run:
+        try:
+            rot, pos, target = alignment(camera_poses(data))
+            euler = euler_for_splat_transform(rot)
+            ply = work / 'scene-aligned.ply'
+            ply_with_comment(plys[-1], ply, start_comment(pos, target))
+            report['alignment'] = {'euler': [round(a, 3) for a in euler], 'start': [round(x, 4) for x in pos], 'target': [round(x, 4) for x in target]}
+        except Exception as e:  # без камер — прежний поворот, стартовый вид посчитает тур
+            report['warnings'].append(f'Не удалось выровнять сцену по камерам ({e}); возможен наклон.')
+    r.run(export_cmd(ply, sog, gpu, euler), 'export')
+    if ply != plys[-1]:
+        ply.unlink(missing_ok=True)
+    report['stages']['export'] = round(time.monotonic() - t0, 1)
+    if not args.dry_run:
+        report['sog_bytes'] = sog.stat().st_size
+        if args.keep_ply:
+            shutil.copy2(plys[-1], out / 'scene.ply')
+    report['status'] = 'ok'
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description='Видео квартиры → сцена SOG для фотореалистичного тура.')
+    ap.add_argument('video', help='видеофайл (mp4, mov)')
+    ap.add_argument('--out', required=True, help='папка результата: scene.sog и report.json')
+    ap.add_argument('--work', help='рабочая папка (по умолчанию <out>/work); при повторном запуске готовые этапы пропускаются')
+    ap.add_argument('--preset', choices=sorted(PRESETS), default='standard', help='fast — черновик, standard — для показа')
+    ap.add_argument('--frames', type=int, help='сколько кадров брать (по умолчанию из пресета)')
+    ap.add_argument('--mapper', choices=['global', 'incremental'], default='global', help='global (GLOMAP) быстрее; incremental — запасной, надёжнее на трудных съёмках')
+    ap.add_argument('--cpu-colmap', action='store_true', help='COLMAP без видеокарты (медленно; для отладки)')
+    ap.add_argument('--keep-work', action='store_true', help='не удалять кадры-кандидаты')
+    ap.add_argument('--keep-ply', action='store_true', help='сохранить и несжатый PLY')
+    ap.add_argument('--min-duration', type=float, default=MIN_DURATION_S,
+                    help=f'минимальная длина видео, с (по умолчанию {MIN_DURATION_S}; меньше — только для коротких тестовых клипов)')
+    ap.add_argument('--dry-run', action='store_true', help='только показать команды')
+    args = ap.parse_args(argv)
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    code = 0
+    try:
+        report = process(args)
+    except BadVideo as e:
+        report = {'status': 'bad_video', 'error': str(e), 'tips': TIPS}
+        print(f'\n✗ Видео не подходит: {e}', file=sys.stderr)
+        code = 2
+    except ToolError as e:
+        report = {'status': 'error', 'error': str(e)}
+        print(f'\n✗ Сбой: {e}', file=sys.stderr)
+        code = 1
+    report['total_seconds'] = round(time.monotonic() - t0, 1)
+    (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    if code == 0:
+        for w in report.get('warnings', []):
+            print(f'⚠ {w}')
+        if args.dry_run:
+            print('\n✓ Пробный прогон: команды выше, ничего не запускалось.')
+        else:
+            print(f'\n✓ Готово за {report["total_seconds"] / 60:.1f} мин: {out / "scene.sog"}')
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
