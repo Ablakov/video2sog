@@ -170,7 +170,10 @@ cmd_up() {
   local info; info="$(vastai search offers "id=$offer" --raw | jq_ "(lambda o: f\"{o['gpu_name']}, \${o.get('dph_total', 0):.3f}/ч, {o.get('geolocation', '')}\")((d.get('offers', d) if isinstance(d, dict) else d)[0])" 2>/dev/null || echo "предложение $offer")"
   say "Аренда: $info, диск $DISK_GB ГБ"
   local out id
+  # NVIDIA_DRIVER_CAPABILITIES=all: без графической части драйвера в контейнере нет Vulkan,
+  # и splat-transform сжимает SOG на одном ядре процессора (часами вместо минут).
   out="$(vastai create instance "$offer" --image "$IMAGE" --disk "$DISK_GB" --ssh --direct --label "$LABEL" --cancel-unavail \
+        --env '-e NVIDIA_DRIVER_CAPABILITIES=all' \
         --onstart-cmd 'touch /root/.no_auto_tmux' --raw 2>&1 || true)"
   id="$(printf '%s' "$out" | jq_ "d['new_contract']" 2>/dev/null)" || vast_fail "$out"
   state_set instance "$id"
@@ -225,10 +228,11 @@ cmd_run() {
   local extra="$*"  # например --min-duration 8 для короткого тестового клипа
   [[ -f "$video" ]] || die "Нет файла $video"
   local base; base="$(basename "$video")"
-  local job="${base%.*}-$preset"
+  local job="${VAST_JOB:-${base%.*}-$preset}"  # VAST_JOB — своё имя задачи, чтобы не перезаписать прошлый результат
   say "Загружаю $base ($(du -h "$video" | cut -f1))"
+  ssh_ 'mkdir -p /root/jobs /opt/video2sog'  # с готовым образом шага install нет — папки создаём здесь
   scp_ "$video" "$(remote):/root/jobs/$base"
-  scp_ "$HERE/video2sog.py" "$(remote):/opt/video2sog/video2sog.py"  # свежая версия скрипта
+  scp_ "$HERE/video2sog.py" "$HERE/deblur.py" "$(remote):/opt/video2sog/"  # свежие версии скриптов
   say "Обработка ($preset) → $job"
   remote_bg "/root/jobs/$job.log" "/opt/venv/bin/python /opt/video2sog/video2sog.py /root/jobs/$base --out /root/jobs/$job --preset $preset $extra"
   echo "  Забрать результат: pipeline/vast.sh fetch $job"

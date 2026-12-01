@@ -26,7 +26,7 @@ RUN bash /tmp/video2sog/install.sh apt && rm -rf /var/lib/apt/lists/*
 RUN bash /tmp/video2sog/install.sh colmap
 RUN bash /tmp/video2sog/install.sh node
 RUN bash /tmp/video2sog/install.sh gsplat && rm -rf /root/.cache/pip
-COPY video2sog.py /tmp/video2sog/video2sog.py
+COPY video2sog.py deblur.py /tmp/video2sog/
 RUN bash /tmp/video2sog/install.sh script check && rm -rf /tmp/video2sog
 
 # splat-transform: доступ к Vulkan-драйверу хоста (без «graphics» драйвер не пробрасывается).

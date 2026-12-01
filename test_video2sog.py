@@ -99,12 +99,17 @@ class CommandsTest(unittest.TestCase):
         cmd = v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=True)
         self.assertEqual(cmd[cmd.index('-r') + 1], '-90,0,0')
         self.assertNotIn('cpu', cmd)
-        self.assertIn('cpu', v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=False))
+        cpu = v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=False)
+        self.assertIn('cpu', cpu)
+        self.assertEqual(cpu[cpu.index('--sh-palette-size') + 1], str(v.CPU_SH_PALETTE))  # иначе сжатие идёт часами
+        self.assertNotIn('--sh-palette-size', v.export_cmd(Path('in.ply'), Path('out.sog'), gpu_adapter=True))
 
     def test_colmap_loop_detection_only_with_vocab(self):
         with_vocab = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'global', True, '/v.bin')
         self.assertEqual([c[1] for c in with_vocab], ['feature_extractor', 'sequential_matcher', 'global_mapper'])
         self.assertIn('--SequentialMatching.loop_detection', with_vocab[1])
+        threads = int(with_vocab[1][with_vocab[1].index('--SequentialMatching.num_threads') + 1])
+        self.assertLessEqual(threads, v.MATCH_THREADS)  # COLMAP падал при 104 потоках
         without = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'incremental', False, None)
         self.assertNotIn('--SequentialMatching.loop_detection', without[1])
         self.assertEqual(without[2][1], 'mapper')
@@ -112,10 +117,14 @@ class CommandsTest(unittest.TestCase):
 
     def test_train_uses_all_frames(self):
         cmd = v.train_cmd(Path('d'), Path('r'), v.PRESETS['fast'])
-        self.assertEqual(cmd[2], 'mcmc')
+        self.assertEqual(cmd[2], 'default')  # устойчивая стратегия по умолчанию
+        self.assertNotIn('--strategy.cap-max', cmd)  # параметр есть только у MCMC
         self.assertEqual(cmd[cmd.index('--max_steps') + 1], '7000')
         self.assertEqual(cmd[cmd.index('--ply_steps') + 1], '7000')
         self.assertIn('--save_ply', cmd)
+        mcmc = v.train_cmd(Path('d'), Path('r'), v.PRESETS['standard'], 'mcmc')
+        self.assertEqual(mcmc[2], 'mcmc')
+        self.assertEqual(mcmc[mcmc.index('--strategy.cap-max') + 1], '1500000')
 
 
 class DryRunTest(unittest.TestCase):
@@ -127,7 +136,7 @@ class DryRunTest(unittest.TestCase):
             report = json.loads((Path(tmp) / 'report.json').read_text(encoding='utf-8'))
             self.assertEqual(report['status'], 'ok')
             log = out.getvalue()
-            for step in ('ffmpeg', 'feature_extractor', 'global_mapper', 'mcmc', '-90,0,0'):
+            for step in ('ffmpeg', 'feature_extractor', 'global_mapper', 'simple_trainer.py default', '-90,0,0'):
                 self.assertIn(step, log)
 
     def test_bad_video_report_has_tips(self):
@@ -211,3 +220,29 @@ class AlignmentTest(unittest.TestCase):
             data = dst.read_bytes()
             self.assertTrue(data.startswith(b'ply\nformat binary_little_endian 1.0\ncomment video2sog_start 1 2 3 4 5 6\nelement vertex 1'))
             self.assertTrue(data.endswith(b'\x00\x00\x80\x3f'))
+
+
+class QualityTest(unittest.TestCase):
+    def test_exposure_fix_on_by_default(self):
+        cmd = v.train_cmd(Path('d'), Path('r'), v.PRESETS['fast'])
+        self.assertEqual(cmd[cmd.index('--post_processing') + 1], 'bilateral_grid')
+        self.assertIn('--bilateral_grid_fused', cmd)
+        self.assertNotIn('--post_processing', v.train_cmd(Path('d'), Path('r'), v.PRESETS['fast'], exposure_fix=False))
+
+    def test_deblur_tiles_cover_frame(self):
+        import deblur
+        for size in (300, 512, 900, 1600):
+            starts = deblur.tiles(size)
+            self.assertEqual(starts[0], 0)
+            self.assertEqual(min(starts[-1] + deblur.TILE, size) if size > deblur.TILE else size, size)  # до края
+            for a, b in zip(starts, starts[1:]):
+                self.assertGreaterEqual(a + deblur.TILE - b, deblur.OVERLAP)  # куски перекрываются
+
+    def test_dry_run_with_deblur(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = v.main(['kv.mp4', '--out', tmp, '--preset', 'fast', '--deblur', '--dry-run'])
+            self.assertEqual(code, 0)
+            log = out.getvalue()
+            self.assertIn('deblur.py', log)
+            self.assertLess(log.index('deblur.py'), log.index('feature_extractor'))  # до COLMAP

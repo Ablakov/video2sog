@@ -55,6 +55,7 @@ TOOLS = {
     'colmap': os.environ.get('COLMAP', 'colmap'),
     'trainer': os.environ.get('GSPLAT_TRAINER', '/opt/gsplat/examples/simple_trainer.py'),
     'splat_transform': os.environ.get('SPLAT_TRANSFORM', 'splat-transform'),
+    'deblur': os.environ.get('DEBLUR', str(Path(__file__).with_name('deblur.py'))),
     'vocab_tree': os.environ.get('COLMAP_VOCAB_TREE', '/opt/colmap/vocab_tree.bin'),
 }
 
@@ -225,12 +226,19 @@ def extract_cmd(video: Path, out_dir: Path, fps: float, long_side: int) -> list[
             '-vf', f'fps={fps},{scale}', '-q:v', '2', str(out_dir / '%06d.jpg')]
 
 
+MATCH_THREADS = 16
+
+
 def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vocab_tree: str | None) -> list[list[str]]:
     c = TOOLS['colmap']
     g = '1' if gpu else '0'
+    # Потоки сопоставления — не больше MATCH_THREADS: на машине со 104 ядрами COLMAP 4.2.1 падал при
+    # индексации кадров для поиска петель («corrupted size vs. prev_size»); сопоставление и так на видеокарте.
+    threads = str(min(os.cpu_count() or MATCH_THREADS, MATCH_THREADS))
     match = [c, 'sequential_matcher', '--database_path', str(db),
              '--FeatureMatching.use_gpu', g, '--SequentialMatching.overlap', '15',
-             '--SequentialMatching.quadratic_overlap', '1']
+             '--SequentialMatching.quadratic_overlap', '1',
+             '--FeatureMatching.num_threads', threads, '--SequentialMatching.num_threads', threads]
     if vocab_tree:
         # Поиск петель: вернулись в уже снятую комнату — кадры свяжутся, даже если далеко во времени.
         match += ['--SequentialMatching.loop_detection', '1', '--SequentialMatching.vocab_tree_path', vocab_tree]
@@ -247,16 +255,35 @@ def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vo
     ]
 
 
-def train_cmd(data: Path, result: Path, p: Preset) -> list[str]:
-    return [sys.executable, TOOLS['trainer'], 'mcmc',
-            '--disable_viewer',
-            '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
-            '--max_steps', str(p.steps), '--save_ply', '--ply_steps', str(p.steps),
-            '--save_steps', str(p.steps),
-            '--eval_steps', '-1',
-            # Отложенных кадров для оценки не нужно: учимся на всех (кроме первого).
-            '--test_every', '1000000',
-            '--strategy.cap-max', str(p.cap)]
+STRATEGIES = ('default', 'mcmc')
+
+
+def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', exposure_fix: bool = True) -> list[str]:
+    """
+    Обучение gsplat. Стратегия по умолчанию — классическая (из статьи 3DGS): на видео с телефона,
+    где много смазанных кадров, MCMC расходилась (ошибка росла, точки разлетались на тысячи
+    единиц, гауссианы вытягивались в «иглы»), а классическая сходилась на тех же кадрах.
+    MCMC — опция для резких съёмок: даёт больше деталей, число гауссиан ограничено p.cap.
+    """
+    cmd = [sys.executable, TOOLS['trainer'], strategy,
+           '--disable_viewer',
+           '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
+           '--max_steps', str(p.steps), '--save_ply', '--ply_steps', str(p.steps),
+           '--save_steps', str(p.steps),
+           '--eval_steps', '-1',
+           # Отложенных кадров для оценки не нужно: учимся на всех (кроме первого).
+           '--test_every', '1000000']
+    if strategy == 'mcmc':
+        cmd += ['--strategy.cap-max', str(p.cap)]
+    if exposure_fix:
+        # Поправка яркости и цвета для каждого кадра (bilateral grid): телефон меняет экспозицию
+        # и баланс белого на ходу — без поправки модель «запекает» эти перепады пятнами в сцену.
+        cmd += ['--post_processing', 'bilateral_grid', '--bilateral_grid_fused']
+    return cmd
+
+
+def deblur_cmd(src: Path, dst: Path) -> list[str]:
+    return [sys.executable, TOOLS['deblur'], str(src), str(dst)]
 
 
 # ---------------------------------------------------------------- ориентация и стартовый вид
@@ -363,11 +390,17 @@ def camera_poses(data_dir: Path) -> list[Mat]:
     return [m.tolist() for m in p.camtoworlds]
 
 
+# Палитра цветов SOG при сжатии на процессоре (на видеокарте размер подбирается по точности цвета).
+CPU_SH_PALETTE = 16384
+
+
 def export_cmd(ply: Path, sog: Path, gpu_adapter: bool, euler: tuple[float, float, float] = (-90.0, 0.0, 0.0)) -> list[str]:
     # По умолчанию (камер нет) — поворот на −90° вокруг x: «вверх» gsplat (z) переходит в −y файла.
     cmd = [TOOLS['splat_transform'], '-w']
     if not gpu_adapter:
-        cmd += ['-g', 'cpu']
+        # Без видеокарты палитра цветов подбирается в один поток за время ~ точки × палитра:
+        # сцена из 300 тыс. точек с палитрой по умолчанию (65536) сжималась 10 часов.
+        cmd += ['-g', 'cpu', '--sh-palette-size', str(CPU_SH_PALETTE)]
     return cmd + [str(ply), '-r', ','.join(_angle(a) for a in euler), '-N', str(sog)]
 
 
@@ -507,6 +540,21 @@ def process(args: argparse.Namespace) -> dict:
     selected = len(list(images.glob('*.jpg'))) if not args.dry_run else preset.frames
     report['selected_frames'] = selected
 
+    # 2б. Убирание смаза нейросетью (NAFNet, по флагу --deblur); исходные кадры — в images-orig
+    if args.deblur and not done(work, 'deblur'):
+        t0 = stage('deblur', 'Убирание смаза с кадров (NAFNet)')
+        orig = work / 'images-orig'
+        if not args.dry_run:
+            if not orig.exists():
+                images.rename(orig)
+            shutil.rmtree(images, ignore_errors=True)
+        r.run(deblur_cmd(orig, images), 'deblur')
+        if not args.dry_run:
+            scores = [sharpness(f) for f in sorted(images.glob('*.jpg'))]
+            report['blurry_share_after_deblur'] = round(blurry_share(scores), 3)
+            print(f"  смазанных кадров: {report.get('blurry_share', 0):.0%} → {report['blurry_share_after_deblur']:.0%}")
+        finish('deblur', t0)
+
     # 3. Положения камер (COLMAP)
     cdir = work / 'colmap'
     sparse = cdir / 'sparse'
@@ -550,7 +598,7 @@ def process(args: argparse.Namespace) -> dict:
         if not args.dry_run:
             (data / 'images').symlink_to(images, target_is_directory=True)
             shutil.copytree(model.path, data / 'sparse' / '0')
-        r.run(train_cmd(data, result, preset), 'train')
+        r.run(train_cmd(data, result, preset, args.strategy, not args.no_exposure_fix), 'train')
         finish('train', t0)
 
     # 6. Сжатие в SOG
@@ -560,7 +608,8 @@ def process(args: argparse.Namespace) -> dict:
         raise ToolError(f'Обучение не сохранило PLY в {result / "ply"}')
     gpu = args.dry_run or splat_gpu_available()
     if not gpu:
-        report['warnings'].append('splat-transform не видит видеокарту (нужен Vulkan) — сжатие идёт на процессоре, это в 5–10 раз дольше.')
+        report['warnings'].append('splat-transform не видит видеокарту (нужен Vulkan; в Docker — NVIDIA_DRIVER_CAPABILITIES=all) — '
+                                  f'сжатие идёт на процессоре: часами вместо секунд, палитра цветов уменьшена до {CPU_SH_PALETTE}.')
     sog = out / 'scene.sog'
     ply, euler = plys[-1], (-90.0, 0.0, 0.0)
     if not args.dry_run:
@@ -595,6 +644,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--cpu-colmap', action='store_true', help='COLMAP без видеокарты (медленно; для отладки)')
     ap.add_argument('--keep-work', action='store_true', help='не удалять кадры-кандидаты')
     ap.add_argument('--keep-ply', action='store_true', help='сохранить и несжатый PLY')
+    ap.add_argument('--deblur', action='store_true',
+                    help='убрать смаз с кадров нейросетью NAFNet перед реконструкцией (+1–3 мин; для съёмки при слабом свете)')
+    ap.add_argument('--no-exposure-fix', action='store_true',
+                    help='не выравнивать яркость и цвет между кадрами при обучении')
+    ap.add_argument('--strategy', choices=STRATEGIES, default='default',
+                    help='обучение gsplat: default — устойчивое (по умолчанию), mcmc — больше деталей на резких съёмках, но может разойтись')
     ap.add_argument('--min-duration', type=float, default=MIN_DURATION_S,
                     help=f'минимальная длина видео, с (по умолчанию {MIN_DURATION_S}; меньше — только для коротких тестовых клипов)')
     ap.add_argument('--dry-run', action='store_true', help='только показать команды')

@@ -101,7 +101,7 @@ pipeline/vast.sh down
 | `up`: «Машина не запустилась за 20 минут» | хост тормозит. Выполните `down`, потом `up` с другим номером из `offers` |
 | установка упала на скачивании (GitHub, PyPI, nodejs.org) | у хоста проблемы с сетью: `down`, затем `up` на другой машине |
 | установка упала при сборке | пришлите конец журнала (`pipeline/vast.sh logs`) — разберу |
-| в конце установки нет видеокарты в списке Vulkan | всё работает, но сжатие в SOG идёт на процессоре: для `fast` это лишние ~10 минут |
+| в отчёте «splat-transform не видит видеокарту» | сжатие шло на процессоре — часами. `up` передаёт машине `NVIDIA_DRIVER_CAPABILITIES=all`; если не помогло, хост без графического драйвера: `down`, затем `up` на другой машине |
 | `run` закончился с кодом 2 | видео не подошло: причина и советы в `report.json` (`pipeline/vast.sh fetch …`) |
 | `offers` ничего не нашёл | ослабьте фильтр: `VAST_QUERY='num_gpus=1 gpu_ram>=20 compute_cap>=800 cuda_vers>=12.8 disk_space>=150 verified=true rentable=true' pipeline/vast.sh offers` |
 
