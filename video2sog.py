@@ -68,6 +68,7 @@ TOOLS = {
     'splat_transform': os.environ.get('SPLAT_TRANSFORM', 'splat-transform'),
     'deblur': os.environ.get('DEBLUR', str(Path(__file__).with_name('deblur.py'))),
     'vocab_tree': os.environ.get('COLMAP_VOCAB_TREE', '/opt/colmap/vocab_tree.bin'),
+    'lightglue': os.environ.get('COLMAP_LIGHTGLUE', '/opt/colmap/sift-lightglue.onnx'),
 }
 
 MIN_DURATION_S = 20
@@ -250,7 +251,8 @@ def extract_cmd(video: Path, out_dir: Path, fps: float, long_side: int) -> list[
 MATCH_THREADS = 16
 
 
-def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vocab_tree: str | None) -> list[list[str]]:
+def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vocab_tree: str | None,
+                lightglue: str | None = None) -> list[list[str]]:
     c = TOOLS['colmap']
     g = '1' if gpu else '0'
     # Потоки сопоставления — не больше MATCH_THREADS: на машине со 104 ядрами COLMAP 4.2.1 падал при
@@ -260,6 +262,9 @@ def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vo
              '--FeatureMatching.use_gpu', g, '--SequentialMatching.overlap', '15',
              '--SequentialMatching.quadratic_overlap', '1',
              '--FeatureMatching.num_threads', threads, '--SequentialMatching.num_threads', threads]
+    if lightglue:
+        # Нейросетевое сопоставление признаков SIFT (LightGlue): больше верных пар на смазанных и однотонных кадрах.
+        match += ['--FeatureMatching.type', 'SIFT_LIGHTGLUE', '--SiftMatching.lightglue_model_path', lightglue]
     if vocab_tree:
         # Поиск петель: вернулись в уже снятую комнату — кадры свяжутся, даже если далеко во времени.
         match += ['--SequentialMatching.loop_detection', '1', '--SequentialMatching.vocab_tree_path', vocab_tree]
@@ -627,7 +632,14 @@ def process(args: argparse.Namespace) -> dict:
         vocab = TOOLS['vocab_tree'] if Path(TOOLS['vocab_tree']).exists() or args.dry_run else None
         if not vocab:
             report['warnings'].append('Словарь для поиска петель не найден: кадры свяжутся только с соседними по времени.')
-        for cmd in colmap_cmds(cdir / 'database.db', images, sparse, args.mapper, not args.cpu_colmap, vocab):
+        lightglue = None
+        if args.matcher == 'lightglue':
+            if Path(TOOLS['lightglue']).exists() or args.dry_run:
+                lightglue = TOOLS['lightglue']
+            else:
+                report['warnings'].append(f'Нет весов LightGlue ({TOOLS["lightglue"]}) — кадры сопоставлены классическим способом.')
+        report['matcher'] = 'lightglue' if lightglue else 'sift'
+        for cmd in colmap_cmds(cdir / 'database.db', images, sparse, args.mapper, not args.cpu_colmap, vocab, lightglue):
             r.run(cmd, 'colmap')
         finish('colmap', t0)
 
@@ -709,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--preset', choices=sorted(PRESETS), default='standard', help='fast — черновик, standard — для показа')
     ap.add_argument('--frames', type=int, help='сколько кадров брать (по умолчанию — по пресету и длине видео)')
     ap.add_argument('--mapper', choices=['global', 'incremental'], default='global', help='global (GLOMAP) быстрее; incremental — запасной, надёжнее на трудных съёмках')
+    ap.add_argument('--matcher', choices=['sift', 'lightglue'], default='sift',
+                    help='сопоставление кадров: sift — классическое; lightglue — нейросетью (больше привязанных кадров на трудных съёмках)')
     ap.add_argument('--cpu-colmap', action='store_true', help='COLMAP без видеокарты (медленно; для отладки)')
     ap.add_argument('--keep-work', action='store_true', help='не удалять кадры-кандидаты')
     ap.add_argument('--keep-ply', action='store_true', help='сохранить и несжатый PLY')

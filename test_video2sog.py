@@ -112,6 +112,11 @@ class CommandsTest(unittest.TestCase):
         threads = int(with_vocab[1][with_vocab[1].index('--SequentialMatching.num_threads') + 1])
         self.assertLessEqual(threads, v.MATCH_THREADS)  # COLMAP падал при 104 потоках
         without = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'incremental', False, None)
+        self.assertNotIn('--FeatureMatching.type', with_vocab[1])  # по умолчанию — классическое сопоставление SIFT
+        lg = v.colmap_cmds(Path('db'), Path('img'), Path('sp'), 'global', True, '/v.bin', '/lg.onnx')[1]
+        self.assertEqual(lg[lg.index('--FeatureMatching.type') + 1], 'SIFT_LIGHTGLUE')
+        self.assertEqual(lg[lg.index('--SiftMatching.lightglue_model_path') + 1], '/lg.onnx')
+        self.assertIn('--SequentialMatching.loop_detection', lg)  # поиск петель остаётся
         self.assertNotIn('--SequentialMatching.loop_detection', without[1])
         self.assertEqual(without[2][1], 'mapper')
         self.assertIn('0', without[0])  # use_gpu 0
@@ -251,6 +256,7 @@ class QualityTest(unittest.TestCase):
         self.assertIn('deblur.py', log)
         self.assertLess(log.index('deblur.py'), log.index('feature_extractor'))  # до COLMAP
         self.assertIn(' -F 0.05,', log)
+        self.assertIn('SIFT_LIGHTGLUE', self.dry_run_log('--matcher', 'lightglue'))
         log = self.dry_run_log('--no-deblur', '--no-floater-filter')
         self.assertNotIn('deblur.py', log)
         self.assertNotIn(' -F ', log)
