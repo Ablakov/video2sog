@@ -1,5 +1,6 @@
 """Тесты логики конвейера, которая не требует видеокарты: python3 -m unittest discover pipeline"""
 import contextlib
+import importlib.util
 import math
 import io
 import json
@@ -268,6 +269,7 @@ class QualityTest(unittest.TestCase):
         self.assertLess(gpu.index('-F'), gpu.index('out.sog'))
         self.assertNotIn('-F', v.export_cmd(Path('in.ply'), Path('out.sog'), False, floater_voxel=0.048))
 
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'нет numpy (он есть в образе; на машине тестов GitHub — нет)')
     def test_floater_voxel_scales_with_scene(self):
         import numpy as np
         rng = np.random.default_rng(1)
