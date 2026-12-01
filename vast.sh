@@ -192,6 +192,8 @@ cmd_up() {
   read -r host port < <(ssh_addr "$id")
   state_set host "$host"
   state_set port "$port"
+  # Адреса машин Vast.ai повторяются: старый ключ того же адреса мешал бы подключиться.
+  ssh-keygen -R "[$host]:$port" -f "$KNOWN" >/dev/null 2>&1 || true
   echo "  SSH: root@$host -p $port"
   for _ in $(seq 1 30); do ssh_ true 2>/dev/null && break; sleep 5; done
   ssh_ 'nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader' || die 'Машина не отвечает по SSH: pipeline/vast.sh status'

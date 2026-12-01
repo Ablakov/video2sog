@@ -49,6 +49,17 @@ PRESETS = {
     'standard': Preset(frames=300, long_side=1600, steps=30_000, cap=1_500_000),
 }
 
+# Число кадров пресета — на столько секунд видео; длиннее — пропорционально больше, но не больше чем втрое.
+FRAMES_BASE_SECONDS = 30
+FRAMES_MAX_FACTOR = 3
+
+# Чистка «облаков» (splat-transform --filter-floaters, только на видеокарте): удаляются гауссианы, не
+# дающие вклада ни в один плотный воксель. Масштаб сцены после COLMAP произвольный, поэтому размер
+# вокселя — доля размера сцены: 1/100 соответствует 5 см для комнаты в 5 м (значение по умолчанию утилиты).
+FLOATER_VOXELS = 100
+FLOATER_OPACITY = 0.1
+FLOATER_MIN_CONTRIBUTION = 0.004
+
 TOOLS = {
     'ffmpeg': os.environ.get('FFMPEG', 'ffmpeg'),
     'ffprobe': os.environ.get('FFPROBE', 'ffprobe'),
@@ -134,6 +145,16 @@ def check_video(v: VideoInfo, min_duration: float = MIN_DURATION_S) -> list[str]
     if min(v.width, v.height) < 720:
         warnings.append('Разрешение ниже 720p: сцена будет размытой.')
     return warnings
+
+
+def frames_for(duration: float, preset: Preset) -> int:
+    """
+    Сколько кадров брать: число из пресета рассчитано на ~30 с обхода одной комнаты. Длинное видео
+    (обход квартиры) получает больше кадров — до втрое, иначе соседние кадры расходятся слишком далеко
+    и съёмка распадается на части. Время привязки кадров и убирания смаза растёт пропорционально.
+    """
+    want = round(preset.frames * duration / FRAMES_BASE_SECONDS)
+    return max(preset.frames, min(want, preset.frames * FRAMES_MAX_FACTOR))
 
 
 def candidate_fps(v: VideoInfo, frames: int, oversample: int = 3) -> float:
@@ -394,14 +415,54 @@ def camera_poses(data_dir: Path) -> list[Mat]:
 CPU_SH_PALETTE = 16384
 
 
-def export_cmd(ply: Path, sog: Path, gpu_adapter: bool, euler: tuple[float, float, float] = (-90.0, 0.0, 0.0)) -> list[str]:
+def export_cmd(ply: Path, sog: Path, gpu_adapter: bool, euler: tuple[float, float, float] = (-90.0, 0.0, 0.0),
+               floater_voxel: float | None = None) -> list[str]:
     # По умолчанию (камер нет) — поворот на −90° вокруг x: «вверх» gsplat (z) переходит в −y файла.
     cmd = [TOOLS['splat_transform'], '-w']
     if not gpu_adapter:
         # Без видеокарты палитра цветов подбирается в один поток за время ~ точки × палитра:
         # сцена из 300 тыс. точек с палитрой по умолчанию (65536) сжималась 10 часов.
         cmd += ['-g', 'cpu', '--sh-palette-size', str(CPU_SH_PALETTE)]
-    return cmd + [str(ply), '-r', ','.join(_angle(a) for a in euler), '-N', str(sog)]
+    cmd += [str(ply), '-r', ','.join(_angle(a) for a in euler), '-N']
+    if floater_voxel and gpu_adapter:  # фильтр работает только на видеокарте
+        cmd += ['-F', f'{floater_voxel:.4g},{FLOATER_OPACITY},{FLOATER_MIN_CONTRIBUTION}']
+    return cmd + [str(sog)]
+
+
+def ply_positions(path: Path):
+    """Координаты x, y, z гауссиан из бинарного PLY (numpy-массив N×3)."""
+    import numpy as np
+
+    types = {'float': 'f4', 'float32': 'f4', 'double': 'f8', 'uchar': 'u1', 'uint8': 'u1', 'char': 'i1', 'int8': 'i1',
+             'short': 'i2', 'ushort': 'u2', 'int': 'i4', 'int32': 'i4', 'uint': 'u4', 'uint32': 'u4'}
+    with open(path, 'rb') as f:
+        if not f.readline().startswith(b'ply'):
+            raise ToolError(f'{path} — не PLY')
+        count, fields, endian, in_vertex = 0, [], '<', False
+        while (line := f.readline().decode('ascii', 'replace').strip()) != 'end_header':
+            parts = line.split()
+            if parts[:1] == ['format']:
+                if parts[1] == 'ascii':
+                    raise ToolError(f'{path}: текстовый PLY не поддерживается')
+                endian = '>' if parts[1] == 'binary_big_endian' else '<'
+            elif parts[:1] == ['element']:
+                in_vertex = parts[1] == 'vertex'
+                if in_vertex:
+                    count = int(parts[2])
+            elif parts[:1] == ['property'] and in_vertex:
+                fields.append((parts[2], endian + types[parts[1]]))
+        data = np.fromfile(f, dtype=np.dtype(fields), count=count)
+    return np.stack([data['x'], data['y'], data['z']], axis=1).astype(np.float64)
+
+
+def floater_voxel(ply: Path) -> float:
+    """Размер вокселя для чистки «облаков»: доля размера сцены без крайних 2% точек по каждой оси."""
+    import numpy as np
+
+    pos = ply_positions(ply)
+    pos = pos[np.isfinite(pos).all(axis=1)]
+    lo, hi = np.percentile(pos, 2, axis=0), np.percentile(pos, 98, axis=0)
+    return float((hi - lo).max()) / FLOATER_VOXELS
 
 
 def _angle(a: float) -> str:
@@ -485,8 +546,6 @@ def splat_gpu_available() -> bool:
 
 def process(args: argparse.Namespace) -> dict:
     preset = PRESETS[args.preset]
-    if args.frames:
-        preset = Preset(args.frames, preset.long_side, preset.steps, preset.cap)
     video = Path(args.video).resolve()
     out = Path(args.out).resolve()
     work = Path(args.work).resolve() if args.work else out / 'work'
@@ -513,6 +572,9 @@ def process(args: argparse.Namespace) -> dict:
         info = parse_probe(json.loads(raw))
     report['video_info'] = info.__dict__
     report['warnings'] += check_video(info, args.min_duration)
+    frames = args.frames or frames_for(info.duration, preset)
+    preset = Preset(frames, preset.long_side, preset.steps, preset.cap)
+    report['frames'] = frames
     finish('probe', t0)
 
     # 2. Кадры-кандидаты и отбор резких
@@ -540,7 +602,7 @@ def process(args: argparse.Namespace) -> dict:
     selected = len(list(images.glob('*.jpg'))) if not args.dry_run else preset.frames
     report['selected_frames'] = selected
 
-    # 2б. Убирание смаза нейросетью (NAFNet, по флагу --deblur); исходные кадры — в images-orig
+    # 2б. Убирание смаза нейросетью (NAFNet; выключается --no-deblur); исходные кадры — в images-orig
     if args.deblur and not done(work, 'deblur'):
         t0 = stage('deblur', 'Убирание смаза с кадров (NAFNet)')
         orig = work / 'images-orig'
@@ -621,7 +683,13 @@ def process(args: argparse.Namespace) -> dict:
             report['alignment'] = {'euler': [round(a, 3) for a in euler], 'start': [round(x, 4) for x in pos], 'target': [round(x, 4) for x in target]}
         except Exception as e:  # без камер — прежний поворот, стартовый вид посчитает тур
             report['warnings'].append(f'Не удалось выровнять сцену по камерам ({e}); возможен наклон.')
-    r.run(export_cmd(ply, sog, gpu, euler), 'export')
+    voxel = None
+    if args.floater_filter and gpu:
+        voxel = 0.05 if args.dry_run else floater_voxel(ply)
+        report['floater_voxel'] = round(voxel, 5)
+    elif args.floater_filter:
+        report['warnings'].append('Чистка «облаков» пропущена: она работает только на видеокарте.')
+    r.run(export_cmd(ply, sog, gpu, euler, voxel), 'export')
     if ply != plys[-1]:
         ply.unlink(missing_ok=True)
     report['stages']['export'] = round(time.monotonic() - t0, 1)
@@ -639,13 +707,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--out', required=True, help='папка результата: scene.sog и report.json')
     ap.add_argument('--work', help='рабочая папка (по умолчанию <out>/work); при повторном запуске готовые этапы пропускаются')
     ap.add_argument('--preset', choices=sorted(PRESETS), default='standard', help='fast — черновик, standard — для показа')
-    ap.add_argument('--frames', type=int, help='сколько кадров брать (по умолчанию из пресета)')
+    ap.add_argument('--frames', type=int, help='сколько кадров брать (по умолчанию — по пресету и длине видео)')
     ap.add_argument('--mapper', choices=['global', 'incremental'], default='global', help='global (GLOMAP) быстрее; incremental — запасной, надёжнее на трудных съёмках')
     ap.add_argument('--cpu-colmap', action='store_true', help='COLMAP без видеокарты (медленно; для отладки)')
     ap.add_argument('--keep-work', action='store_true', help='не удалять кадры-кандидаты')
     ap.add_argument('--keep-ply', action='store_true', help='сохранить и несжатый PLY')
-    ap.add_argument('--deblur', action='store_true',
-                    help='убрать смаз с кадров нейросетью NAFNet перед реконструкцией (+1–3 мин; для съёмки при слабом свете)')
+    ap.add_argument('--deblur', action=argparse.BooleanOptionalAction, default=True,
+                    help='убирать смаз с кадров нейросетью NAFNet перед реконструкцией (по умолчанию; +~0,5 с на кадр). '
+                         '--no-deblur — без него')
+    ap.add_argument('--floater-filter', action=argparse.BooleanOptionalAction, default=True,
+                    help='убирать висящие в воздухе «облака» при сжатии (по умолчанию; только на видеокарте). '
+                         '--no-floater-filter — без чистки')
     ap.add_argument('--no-exposure-fix', action='store_true',
                     help='не выравнивать яркость и цвет между кадрами при обучении')
     ap.add_argument('--strategy', choices=STRATEGIES, default='default',

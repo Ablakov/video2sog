@@ -238,11 +238,47 @@ class QualityTest(unittest.TestCase):
             for a, b in zip(starts, starts[1:]):
                 self.assertGreaterEqual(a + deblur.TILE - b, deblur.OVERLAP)  # куски перекрываются
 
-    def test_dry_run_with_deblur(self):
+    def dry_run_log(self, *extra):
         with tempfile.TemporaryDirectory() as tmp:
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                code = v.main(['kv.mp4', '--out', tmp, '--preset', 'fast', '--deblur', '--dry-run'])
+                code = v.main(['kv.mp4', '--out', tmp, '--preset', 'fast', '--dry-run', *extra])
             self.assertEqual(code, 0)
-            log = out.getvalue()
-            self.assertIn('deblur.py', log)
-            self.assertLess(log.index('deblur.py'), log.index('feature_extractor'))  # до COLMAP
+            return out.getvalue()
+
+    def test_deblur_and_floater_filter_on_by_default(self):
+        log = self.dry_run_log()
+        self.assertIn('deblur.py', log)
+        self.assertLess(log.index('deblur.py'), log.index('feature_extractor'))  # до COLMAP
+        self.assertIn(' -F 0.05,', log)
+        log = self.dry_run_log('--no-deblur', '--no-floater-filter')
+        self.assertNotIn('deblur.py', log)
+        self.assertNotIn(' -F ', log)
+
+    def test_frames_grow_with_duration(self):
+        std, fast = v.PRESETS['standard'], v.PRESETS['fast']
+        self.assertEqual(v.frames_for(30, std), 300)
+        self.assertEqual(v.frames_for(8, std), 300)  # меньше пресета не берём
+        self.assertEqual(v.frames_for(60, std), 600)
+        self.assertEqual(v.frames_for(600, std), 900)  # не больше чем втрое
+        self.assertEqual(v.frames_for(30, fast), 200)
+
+    def test_floater_filter_only_on_gpu(self):
+        gpu = v.export_cmd(Path('in.ply'), Path('out.sog'), True, floater_voxel=0.048)
+        self.assertEqual(gpu[gpu.index('-F') + 1], f'0.048,{v.FLOATER_OPACITY},{v.FLOATER_MIN_CONTRIBUTION}')
+        self.assertLess(gpu.index('-F'), gpu.index('out.sog'))
+        self.assertNotIn('-F', v.export_cmd(Path('in.ply'), Path('out.sog'), False, floater_voxel=0.048))
+
+    def test_floater_voxel_scales_with_scene(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        pts = rng.uniform(0, 5, size=(20000, 3)).astype('<f4')
+        pts[:50] = 1000  # редкие далёкие выбросы не должны раздувать размер
+        extra = np.zeros((len(pts), 2), dtype='<f4')
+        with tempfile.TemporaryDirectory() as tmp:
+            ply = Path(tmp) / 'scene.ply'
+            header = ('ply\nformat binary_little_endian 1.0\nelement vertex %d\n'
+                      'property float x\nproperty float y\nproperty float z\n'
+                      'property float opacity\nproperty float scale_0\nend_header\n') % len(pts)
+            ply.write_bytes(header.encode() + np.hstack([pts, extra]).tobytes())
+            voxel = v.floater_voxel(ply)
+        self.assertAlmostEqual(voxel, 0.048, delta=0.002)  # 5 м × 96% / 100
