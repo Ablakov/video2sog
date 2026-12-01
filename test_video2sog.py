@@ -142,7 +142,7 @@ class DryRunTest(unittest.TestCase):
             report = json.loads((Path(tmp) / 'report.json').read_text(encoding='utf-8'))
             self.assertEqual(report['status'], 'ok')
             log = out.getvalue()
-            for step in ('ffmpeg', 'feature_extractor', 'global_mapper', 'simple_trainer.py default', '-90,0,0'):
+            for step in ('ffmpeg', 'feature_extractor', 'global_mapper', 'simple_trainer.py', '-- default', '-90,0,0'):
                 self.assertIn(step, log)
 
     def test_bad_video_report_has_tips(self):
@@ -268,6 +268,55 @@ class QualityTest(unittest.TestCase):
         self.assertEqual(v.frames_for(60, std), 600)
         self.assertEqual(v.frames_for(600, std), 900)  # не больше чем втрое
         self.assertEqual(v.frames_for(30, fast), 200)
+
+    def test_eval_split_takes_sharp_frames_only(self):
+        names = [f'{i:06d}.jpg' for i in range(1, 25)]
+        sharp = set(names) - {'000009.jpg', '000010.jpg'}
+        val, blurry = v.eval_split(names, sharp, every=8)
+        self.assertEqual(val, ['000001.jpg', '000017.jpg'])  # 000009 — смазанный, в проверку не идёт
+        self.assertEqual(blurry, ['000009.jpg', '000010.jpg'])
+
+    def test_train_options(self):
+        p = v.PRESETS['standard']
+        plain = v.train_cmd(Path('d'), Path('r'), p)
+        self.assertEqual(plain[1], v.TOOLS['trainer'])  # без выбора кадров — gsplat напрямую
+        self.assertEqual(plain[plain.index('--eval_steps') + 1], '-1')
+        opts = v.TrainOptions(pose_opt=True, depth_loss=True, antialiased=True, absgrad=True, sharp_only=True, eval=True)
+        cmd = v.train_cmd(Path('d'), Path('r'), p, 'default', True, opts, Path('val.txt'), Path('blur.txt'))
+        self.assertEqual(cmd[1], v.TOOLS['train'])
+        self.assertEqual(cmd[cmd.index('--val-names') + 1], 'val.txt')
+        self.assertEqual(cmd[cmd.index('--exclude-names') + 1], 'blur.txt')
+        self.assertEqual(cmd[cmd.index('--') + 1], 'default')
+        self.assertEqual(cmd[cmd.index('--eval_steps') + 1], str(p.steps))
+        for flag in ('--use_color_correction_metric', '--pose_opt', '--depth_loss', '--antialiased', '--strategy.absgrad'):
+            self.assertIn(flag, cmd)
+        self.assertNotIn('--test_every', cmd)
+
+    def test_train_wrapper_split(self):
+        import train
+        names = ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg']
+        self.assertEqual(train.split_indices(names, 'train', {'a.jpg'}, {'c.jpg'}), [1, 3])
+        self.assertEqual(train.split_indices(names, 'val', {'a.jpg'}, {'c.jpg'}), [0])
+
+    def test_metrics_from_last_eval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = Path(tmp) / 'stats'
+            stats.mkdir()
+            (stats / 'val_step6999.json').write_text('{"psnr": 20.0}')
+            (stats / 'val_step29999.json').write_text('{"psnr": 24.123456, "cc_psnr": 25.5, "num_GS": 300000, "ellipse_time": 0.1}')
+            self.assertEqual(v.read_metrics(Path(tmp)), {'psnr': 24.1235, 'cc_psnr': 25.5, 'num_GS': 300000})
+            self.assertEqual(v.read_metrics(Path(tmp) / 'нет'), {})
+
+    def test_dry_run_eval_uses_wrapper(self):
+        log = self.dry_run_log('--eval', '--pose-opt')
+        self.assertIn('train.py --trainer', log)
+        self.assertIn('--exclude-names', log)  # обучение только на резких — по умолчанию
+        self.assertIn('--pose_opt', log)
+
+    def test_sharp_only_can_be_disabled(self):
+        log = self.dry_run_log('--no-sharp-only')
+        self.assertNotIn('train.py --trainer', log)
+        self.assertNotIn('--exclude-names', log)
 
     def test_floater_filter_only_on_gpu(self):
         gpu = v.export_cmd(Path('in.ply'), Path('out.sog'), True, floater_voxel=0.048)

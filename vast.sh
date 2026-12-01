@@ -234,7 +234,7 @@ cmd_run() {
   say "Загружаю $base ($(du -h "$video" | cut -f1))"
   ssh_ 'mkdir -p /root/jobs /opt/video2sog'  # с готовым образом шага install нет — папки создаём здесь
   scp_ "$video" "$(remote):/root/jobs/$base"
-  scp_ "$HERE/video2sog.py" "$HERE/deblur.py" "$(remote):/opt/video2sog/"  # свежие версии скриптов
+  scp_ "$HERE/video2sog.py" "$HERE/deblur.py" "$HERE/train.py" "$(remote):/opt/video2sog/"  # свежие версии скриптов
   say "Обработка ($preset) → $job"
   remote_bg "/root/jobs/$job.log" "/opt/venv/bin/python /opt/video2sog/video2sog.py /root/jobs/$base --out /root/jobs/$job --preset $preset $extra"
   echo "  Забрать результат: pipeline/vast.sh fetch $job"

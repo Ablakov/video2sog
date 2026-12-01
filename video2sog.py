@@ -67,6 +67,7 @@ TOOLS = {
     'trainer': os.environ.get('GSPLAT_TRAINER', '/opt/gsplat/examples/simple_trainer.py'),
     'splat_transform': os.environ.get('SPLAT_TRANSFORM', 'splat-transform'),
     'deblur': os.environ.get('DEBLUR', str(Path(__file__).with_name('deblur.py'))),
+    'train': os.environ.get('TRAIN_WRAPPER', str(Path(__file__).with_name('train.py'))),
     'vocab_tree': os.environ.get('COLMAP_VOCAB_TREE', '/opt/colmap/vocab_tree.bin'),
     'lightglue': os.environ.get('COLMAP_LIGHTGLUE', '/opt/colmap/sift-lightglue.onnx'),
 }
@@ -283,29 +284,82 @@ def colmap_cmds(db: Path, images: Path, sparse: Path, mapper: str, gpu: bool, vo
 
 STRATEGIES = ('default', 'mcmc')
 
+# Оценка качества: каждый EVAL_EVERY-й кадр (из резких) откладывается и не участвует в обучении;
+# по нему считаются PSNR / SSIM / LPIPS — с поправкой цвета, иначе мешают перепады экспозиции телефона.
+EVAL_EVERY = 8
 
-def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', exposure_fix: bool = True) -> list[str]:
+
+@dataclass(frozen=True)
+class TrainOptions:
+    pose_opt: bool = False  # уточнять положения камер при обучении
+    depth_loss: bool = False  # глубина точек COLMAP как подсказка формы
+    antialiased: bool = False  # сглаживание (меньше мерцания при отдалении)
+    absgrad: bool = False  # рост гауссиан по абсолютному градиенту (AbsGS): больше мелких деталей
+    sharp_only: bool = False  # учиться только на резких кадрах
+    eval: bool = False  # отложить проверочные кадры и посчитать метрики
+
+
+def eval_split(names: list[str], sharp: set[str], every: int = EVAL_EVERY) -> tuple[list[str], list[str]]:
+    """Проверочные кадры: каждый every-й по порядку, только резкие. Возвращает (проверочные, смазанные)."""
+    ordered = sorted(names)
+    val = [n for i, n in enumerate(ordered) if i % every == 0 and n in sharp]
+    blurry = [n for n in ordered if n not in sharp]
+    return val, blurry
+
+
+def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', exposure_fix: bool = True,
+              opts: TrainOptions = TrainOptions(), val_names: Path | None = None,
+              exclude_names: Path | None = None) -> list[str]:
     """
     Обучение gsplat. Стратегия по умолчанию — классическая (из статьи 3DGS): на видео с телефона,
     где много смазанных кадров, MCMC расходилась (ошибка росла, точки разлетались на тысячи
     единиц, гауссианы вытягивались в «иглы»), а классическая сходилась на тех же кадрах.
     MCMC — опция для резких съёмок: даёт больше деталей, число гауссиан ограничено p.cap.
     """
-    cmd = [sys.executable, TOOLS['trainer'], strategy,
-           '--disable_viewer',
-           '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
-           '--max_steps', str(p.steps), '--save_ply', '--ply_steps', str(p.steps),
-           '--save_steps', str(p.steps),
-           '--eval_steps', '-1',
-           # Отложенных кадров для оценки не нужно: учимся на всех (кроме первого).
-           '--test_every', '1000000']
+    cmd = [sys.executable, TOOLS['trainer'], strategy]
+    if val_names or exclude_names:
+        # Выбор кадров по именам — через обёртку train.py (gsplat умеет делить только по номеру).
+        cmd = [sys.executable, TOOLS['train'], '--trainer', TOOLS['trainer']]
+        if val_names:
+            cmd += ['--val-names', str(val_names)]
+        if exclude_names:
+            cmd += ['--exclude-names', str(exclude_names)]
+        cmd += ['--', strategy]
+    cmd += ['--disable_viewer',
+            '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
+            '--max_steps', str(p.steps), '--save_ply', '--ply_steps', str(p.steps),
+            '--save_steps', str(p.steps)]
+    if opts.eval:
+        cmd += ['--eval_steps', str(p.steps), '--use_color_correction_metric', '--disable_video']
+    else:
+        # Без оценки отложенных кадров не нужно: учимся на всех (кроме первого).
+        cmd += ['--eval_steps', '-1', '--test_every', '1000000']
     if strategy == 'mcmc':
         cmd += ['--strategy.cap-max', str(p.cap)]
+    if opts.pose_opt:
+        cmd += ['--pose_opt']
+    if opts.depth_loss:
+        cmd += ['--depth_loss']
+    if opts.antialiased:
+        cmd += ['--antialiased']
+    if opts.absgrad and strategy == 'default':
+        # Порог роста для абсолютного градиента — как советуют авторы gsplat (0.0008 вместо 0.0002).
+        cmd += ['--strategy.absgrad', '--strategy.grow_grad2d', '0.0008']
     if exposure_fix:
         # Поправка яркости и цвета для каждого кадра (bilateral grid): телефон меняет экспозицию
         # и баланс белого на ходу — без поправки модель «запекает» эти перепады пятнами в сцену.
         cmd += ['--post_processing', 'bilateral_grid', '--bilateral_grid_fused']
     return cmd
+
+
+def read_metrics(result: Path) -> dict:
+    """Метрики последней оценки gsplat (stats/val_stepNNNN.json), округлённые."""
+    files = sorted((result / 'stats').glob('val_step*.json'), key=lambda p: int(p.stem.rsplit('step', 1)[1]))
+    if not files:
+        return {}
+    stats = json.loads(files[-1].read_text(encoding='utf-8'))
+    keys = ('psnr', 'ssim', 'lpips', 'cc_psnr', 'cc_ssim', 'cc_lpips', 'num_GS')
+    return {k: (round(stats[k], 4) if isinstance(stats[k], float) else stats[k]) for k in keys if k in stats}
 
 
 def deblur_cmd(src: Path, dst: Path) -> list[str]:
@@ -672,8 +726,34 @@ def process(args: argparse.Namespace) -> dict:
         if not args.dry_run:
             (data / 'images').symlink_to(images, target_is_directory=True)
             shutil.copytree(model.path, data / 'sparse' / '0')
-        r.run(train_cmd(data, result, preset, args.strategy, not args.no_exposure_fix), 'train')
+        opts = TrainOptions(args.pose_opt, args.depth_loss, args.antialiased, args.absgrad, args.sharp_only, args.eval)
+        val_file = exclude_file = None
+        if (opts.eval or opts.sharp_only) and not args.dry_run:
+            names = sorted(f.name for f in images.glob('*.jpg'))
+            sharp = {n for n in names if sharpness(images / n) >= BLUR_THRESHOLD}
+            val, blurry = eval_split(names, sharp, EVAL_EVERY if opts.eval else 10**9)
+            if opts.eval:
+                val_file = work / 'val-names.txt'
+                val_file.write_text('\n'.join(val), encoding='utf-8')
+                report['eval_frames'] = len(val)
+            if opts.sharp_only:
+                if len(sharp) - len(val) < 0.3 * len(names):
+                    report['warnings'].append('Резких кадров слишком мало — обучение на всех кадрах.')
+                else:
+                    exclude_file = work / 'blurry-names.txt'
+                    exclude_file.write_text('\n'.join(blurry), encoding='utf-8')
+                    report['train_excluded_blurry'] = len(blurry)
+        elif opts.eval or opts.sharp_only:
+            val_file = work / 'val-names.txt' if opts.eval else None
+            exclude_file = work / 'blurry-names.txt' if opts.sharp_only else None
+        report['train_options'] = {k: v for k, v in opts.__dict__.items() if v}
+        r.run(train_cmd(data, result, preset, args.strategy, not args.no_exposure_fix, opts, val_file, exclude_file), 'train')
         finish('train', t0)
+    if args.eval and not args.dry_run:
+        report['metrics'] = read_metrics(result)
+        if report['metrics']:
+            m = report['metrics']
+            print(f"  качество на отложенных кадрах: PSNR {m.get('cc_psnr', 0):.2f}, SSIM {m.get('cc_ssim', 0):.4f}, LPIPS {m.get('cc_lpips', 0):.3f}")
 
     # 6. Сжатие в SOG
     t0 = stage('export', 'Сжатие в SOG (splat-transform)')
@@ -738,6 +818,16 @@ def main(argv: list[str] | None = None) -> int:
                     help='обучение gsplat: default — устойчивое (по умолчанию), mcmc — больше деталей на резких съёмках, но может разойтись')
     ap.add_argument('--min-duration', type=float, default=MIN_DURATION_S,
                     help=f'минимальная длина видео, с (по умолчанию {MIN_DURATION_S}; меньше — только для коротких тестовых клипов)')
+    g = ap.add_argument_group('обучение (для подбора настроек)')
+    g.add_argument('--eval', action='store_true',
+                   help=f'отложить каждый {EVAL_EVERY}-й резкий кадр и посчитать по нему качество (PSNR/SSIM/LPIPS) в report.json')
+    g.add_argument('--sharp-only', action=argparse.BooleanOptionalAction, default=True,
+                   help='учиться только на резких кадрах; смазанные остаются для COLMAP (по умолчанию включено: '
+                        'на IMG_2994 +0.5 дБ PSNR на отложенных кадрах)')
+    g.add_argument('--pose-opt', action='store_true', help='уточнять положения камер при обучении')
+    g.add_argument('--depth-loss', action='store_true', help='подсказка формы по глубине точек COLMAP')
+    g.add_argument('--antialiased', action='store_true', help='сглаживание (меньше мерцания)')
+    g.add_argument('--absgrad', action='store_true', help='рост гауссиан по абсолютному градиенту (больше деталей)')
     ap.add_argument('--dry-run', action='store_true', help='только показать команды')
     args = ap.parse_args(argv)
 

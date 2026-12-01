@@ -146,7 +146,7 @@ fi
 if want script; then
   step 'Скрипт обработки'
   $SUDO mkdir -p /opt/video2sog
-  $SUDO cp "$HERE/video2sog.py" "$HERE/deblur.py" /opt/video2sog/
+  $SUDO cp "$HERE/video2sog.py" "$HERE/deblur.py" "$HERE/train.py" /opt/video2sog/
 fi
 
 want check || exit 0
