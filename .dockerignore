@@ -3,3 +3,4 @@
 !deblur.py
 !train.py
 !install.sh
+!install/*.sh

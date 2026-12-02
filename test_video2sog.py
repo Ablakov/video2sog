@@ -15,6 +15,25 @@ def info(duration=300, fps=30, w=3840, h=2160, hdr=False):
     return v.VideoInfo(duration, fps, w, h, hdr)
 
 
+class RecipeTest(unittest.TestCase):
+    """Шаги установки: каждый файл install/ШАГ.sh попадает в образ отдельным слоем и в публичный репозиторий."""
+    here = Path(__file__).resolve().parent
+
+    def test_every_install_step_is_copied(self):
+        steps = sorted(p.name for p in (self.here / 'install').glob('*.sh'))
+        self.assertEqual(steps, ['apt.sh', 'check.sh', 'colmap.sh', 'gsplat.sh', 'node.sh', 'script.sh'])
+        docker = (self.here / 'Dockerfile').read_text(encoding='utf-8')
+        publish = (self.here / 'publish.sh').read_text(encoding='utf-8')
+        install = (self.here / 'install.sh').read_text(encoding='utf-8')
+        for name in steps:
+            self.assertIn(f'install/{name}', docker)
+            self.assertIn(f'install/{name}', publish)
+            self.assertIn(f' {name[:-3]}', install.split('for s in', 1)[1].split(';', 1)[0])
+        # тяжёлые шаги копируются раньше лёгких, иначе правка скрипта пересоберёт COLMAP
+        self.assertLess(docker.index('install/colmap.sh'), docker.index('install/script.sh'))
+        self.assertLess(docker.index('install/gsplat.sh'), docker.index('video2sog.py deblur.py'))
+
+
 class ProbeTest(unittest.TestCase):
     def test_parse(self):
         data = {

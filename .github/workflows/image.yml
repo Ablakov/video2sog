@@ -8,7 +8,7 @@ on:
     branches: [main]
     # Пересобирать только при изменении рецепта образа (правка инструкций не запускает сборку на 2 часа);
     # вручную — кнопка «Run workflow» на странице Actions.
-    paths: [Dockerfile, .dockerignore, install.sh, video2sog.py, deblur.py, train.py]
+    paths: [Dockerfile, .dockerignore, install.sh, 'install/**', video2sog.py, deblur.py, train.py]
   workflow_dispatch:
 
 permissions:

@@ -219,7 +219,7 @@ follow() {
 
 cmd_install() {
   say 'Копирую скрипты на машину'
-  tar -czf - -C "$HERE" install.sh video2sog.py | ssh_ 'mkdir -p /root/pipeline /root/jobs && tar -xzf - -C /root/pipeline'
+  tar -czf - -C "$HERE" install.sh install video2sog.py deblur.py train.py | ssh_ 'mkdir -p /root/pipeline /root/jobs && tar -xzf - -C /root/pipeline'
   say 'Установка (40–90 мин)'
   remote_bg /root/install.log 'bash /root/pipeline/install.sh'
 }

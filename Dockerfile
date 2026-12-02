@@ -6,7 +6,7 @@
 # Подробности — pipeline/README.md. Готовый образ собирает GitHub Actions (.github/workflows/image.yml).
 #
 # Всё ставит install.sh — тот же рецепт используется на Vast.ai, где Docker внутри машины запрещён.
-# Каждый шаг — отдельный слой: при повторной сборке готовые шаги берутся из кеша.
+# Каждый шаг (install/ШАГ.sh) — отдельный слой: при повторной сборке неизменённые шаги берутся из кеша.
 
 ARG CUDA_VERSION=12.8.1
 ARG UBUNTU_VERSION=24.04
@@ -21,11 +21,17 @@ ARG CUDA_ARCHS="7.5;8.0;8.6;8.9;9.0"
 ARG BUILD_JOBS=""
 ENV CUDA_ARCHS=${CUDA_ARCHS} BUILD_JOBS=${BUILD_JOBS}
 
-COPY install.sh /tmp/video2sog/install.sh
+# Шаги копируются по одному: слой пересобирается, только если изменился его файл (или общий install.sh).
+COPY install.sh /tmp/video2sog/
+COPY install/apt.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh apt && rm -rf /var/lib/apt/lists/*
+COPY install/colmap.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh colmap
+COPY install/node.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh node
+COPY install/gsplat.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh gsplat && rm -rf /root/.cache/pip
+COPY install/script.sh install/check.sh /tmp/video2sog/install/
 COPY video2sog.py deblur.py train.py /tmp/video2sog/
 RUN bash /tmp/video2sog/install.sh script check && rm -rf /tmp/video2sog
 
