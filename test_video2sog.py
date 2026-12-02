@@ -23,11 +23,14 @@ class RecipeTest(unittest.TestCase):
         steps = sorted(p.name for p in (self.here / 'install').glob('*.sh'))
         self.assertEqual(steps, ['apt.sh', 'check.sh', 'colmap.sh', 'gsplat.sh', 'node.sh', 'script.sh'])
         docker = (self.here / 'Dockerfile').read_text(encoding='utf-8')
-        publish = (self.here / 'publish.sh').read_text(encoding='utf-8')
+        # publish.sh есть только в основном проекте, в публичный репозиторий он не копируется
+        publish_sh = self.here / 'publish.sh'
+        publish = publish_sh.read_text(encoding='utf-8') if publish_sh.exists() else None
         install = (self.here / 'install.sh').read_text(encoding='utf-8')
         for name in steps:
             self.assertIn(f'install/{name}', docker)
-            self.assertIn(f'install/{name}', publish)
+            if publish is not None:
+                self.assertIn(f'install/{name}', publish)
             self.assertIn(f' {name[:-3]}', install.split('for s in', 1)[1].split(';', 1)[0])
         # тяжёлые шаги копируются раньше лёгких, иначе правка скрипта пересоберёт COLMAP
         self.assertLess(docker.index('install/colmap.sh'), docker.index('install/script.sh'))
