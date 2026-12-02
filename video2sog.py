@@ -287,6 +287,10 @@ STRATEGIES = ('default', 'mcmc')
 # Оценка качества: каждый EVAL_EVERY-й кадр (из резких) откладывается и не участвует в обучении;
 # по нему считаются PSNR / SSIM / LPIPS — с поправкой цвета, иначе мешают перепады экспозиции телефона.
 EVAL_EVERY = 8
+# Смазанные кадры убираются из обучения, только если их не меньше этой доли. Замер (--eval, standard):
+# IMG_2994 — смазано 38 %, без них +0,54 дБ PSNR; Beaufort Park — 7 %, без них −0,58 дБ
+# (на коротком ролике каждый кадр — редкий вид, а выигрывать почти нечего).
+SHARP_ONLY_MIN_BLURRY = 0.25
 
 
 @dataclass(frozen=True)
@@ -305,6 +309,16 @@ def eval_split(names: list[str], sharp: set[str], every: int = EVAL_EVERY) -> tu
     val = [n for i, n in enumerate(ordered) if i % every == 0 and n in sharp]
     blurry = [n for n in ordered if n not in sharp]
     return val, blurry
+
+
+def drop_blurry_decision(total: int, val: int, blurry: int) -> tuple[bool, str | None]:
+    """Убирать ли смазанные кадры из обучения. Возвращает (убирать, пояснение для отчёта или None)."""
+    if not total or blurry / total < SHARP_ONLY_MIN_BLURRY:
+        return False, (f'Смазанных кадров {blurry / total:.0%} (меньше {SHARP_ONLY_MIN_BLURRY:.0%}) — '
+                       'обучение на всех: без них сцена теряет виды, а выигрыша почти нет.') if total else None
+    if total - val - blurry < 0.3 * total:
+        return False, 'Резких кадров слишком мало — обучение на всех кадрах.'
+    return True, None
 
 
 def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', exposure_fix: bool = True,
@@ -737,9 +751,11 @@ def process(args: argparse.Namespace) -> dict:
                 val_file.write_text('\n'.join(val), encoding='utf-8')
                 report['eval_frames'] = len(val)
             if opts.sharp_only:
-                if len(sharp) - len(val) < 0.3 * len(names):
-                    report['warnings'].append('Резких кадров слишком мало — обучение на всех кадрах.')
-                else:
+                drop, note = drop_blurry_decision(len(names), len(val), len(blurry))
+                if note:
+                    print(f'  {note}')
+                    report['notes'] = report.get('notes', []) + [note]
+                if drop:
                     exclude_file = work / 'blurry-names.txt'
                     exclude_file.write_text('\n'.join(blurry), encoding='utf-8')
                     report['train_excluded_blurry'] = len(blurry)
@@ -822,8 +838,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument('--eval', action='store_true',
                    help=f'отложить каждый {EVAL_EVERY}-й резкий кадр и посчитать по нему качество (PSNR/SSIM/LPIPS) в report.json')
     g.add_argument('--sharp-only', action=argparse.BooleanOptionalAction, default=True,
-                   help='учиться только на резких кадрах; смазанные остаются для COLMAP (по умолчанию включено: '
-                        'на IMG_2994 +0.5 дБ PSNR на отложенных кадрах)')
+                   help=f'не учиться на смазанных кадрах, если их не меньше {SHARP_ONLY_MIN_BLURRY * 100:.0f}%%; для COLMAP они '
+                        'остаются (по умолчанию включено: на IMG_2994 +0.5 дБ PSNR на отложенных кадрах)')
     g.add_argument('--pose-opt', action='store_true', help='уточнять положения камер при обучении')
     g.add_argument('--depth-loss', action='store_true', help='подсказка формы по глубине точек COLMAP')
     g.add_argument('--antialiased', action='store_true', help='сглаживание (меньше мерцания)')

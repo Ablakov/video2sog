@@ -335,6 +335,22 @@ class QualityTest(unittest.TestCase):
         self.assertIn('--exclude-names', log)  # обучение только на резких — по умолчанию
         self.assertIn('--pose_opt', log)
 
+    def test_blurry_frames_dropped_only_when_many(self):
+        # IMG_2994: 114 из 300 смазаны — убираем; Beaufort Park: 20 из 300 — учимся на всех
+        self.assertEqual(v.drop_blurry_decision(300, 36, 114), (True, None))
+        drop, note = v.drop_blurry_decision(300, 36, 20)
+        self.assertFalse(drop)
+        self.assertIn('7%', note)
+        # смазаны почти все — резких для обучения не хватит
+        drop, note = v.drop_blurry_decision(300, 36, 200)
+        self.assertFalse(drop)
+        self.assertIn('слишком мало', note)
+        self.assertEqual(v.drop_blurry_decision(0, 0, 0), (False, None))
+        # справка печатается (знак процента в тексте справки argparse надо удваивать)
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            v.main(['--help'])
+        self.assertIn('25%', out.getvalue())
+
     def test_sharp_only_can_be_disabled(self):
         log = self.dry_run_log('--no-sharp-only')
         self.assertNotIn('train.py --trainer', log)
