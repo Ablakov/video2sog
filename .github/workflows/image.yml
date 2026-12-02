@@ -70,6 +70,8 @@ jobs:
           build-args: |
             CUDA_ARCHS=8.6;8.9
             BUILD_JOBS=2
-          # Кеш слоёв: если сборка упадёт на gsplat, повторный запуск не пересобирает COLMAP.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          # Кеш слоёв — в ghcr.io рядом с образом (тег buildcache): правка скриптов не пересобирает COLMAP и gsplat.
+          # Не type=gha: кеш Actions ограничен 10 ГБ на репозиторий, слои образа больше (~20 ГБ),
+          # GitHub вытесняет их части, и сборка находит слой, но не его данные («blob … not found») — собирает всё заново.
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
