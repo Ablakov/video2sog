@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import importlib.util
 import json
 import math
 import os
@@ -301,6 +303,8 @@ class TrainOptions:
     absgrad: bool = False  # рост гауссиан по абсолютному градиенту (AbsGS): больше мелких деталей
     sharp_only: bool = False  # учиться только на резких кадрах
     eval: bool = False  # отложить проверочные кадры и посчитать метрики
+    mono_depth: bool = False  # плотная глубина MoGe-2 по каждому кадру (вместе с глубиной точек COLMAP)
+    depth_lambda: float | None = None  # вес подсказки глубины (у gsplat по умолчанию 0.01)
 
 
 def eval_split(names: list[str], sharp: set[str], every: int = EVAL_EVERY) -> tuple[list[str], list[str]]:
@@ -331,13 +335,15 @@ def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', ex
     MCMC — опция для резких съёмок: даёт больше деталей, число гауссиан ограничено p.cap.
     """
     cmd = [sys.executable, TOOLS['trainer'], strategy]
-    if val_names or exclude_names:
-        # Выбор кадров по именам — через обёртку train.py (gsplat умеет делить только по номеру).
+    if val_names or exclude_names or opts.mono_depth:
+        # Выбор кадров по именам и глубина MoGe — через обёртку train.py (gsplat умеет делить только по номеру).
         cmd = [sys.executable, TOOLS['train'], '--trainer', TOOLS['trainer']]
         if val_names:
             cmd += ['--val-names', str(val_names)]
         if exclude_names:
             cmd += ['--exclude-names', str(exclude_names)]
+        if opts.mono_depth:
+            cmd += ['--mono-depth']
         cmd += ['--', strategy]
     cmd += ['--disable_viewer',
             '--data_dir', str(data), '--data_factor', '1', '--result_dir', str(result),
@@ -352,8 +358,10 @@ def train_cmd(data: Path, result: Path, p: Preset, strategy: str = 'default', ex
         cmd += ['--strategy.cap-max', str(p.cap)]
     if opts.pose_opt:
         cmd += ['--pose_opt']
-    if opts.depth_loss:
+    if opts.depth_loss or opts.mono_depth:
         cmd += ['--depth_loss']
+    if opts.depth_lambda is not None and (opts.depth_loss or opts.mono_depth):
+        cmd += ['--depth_lambda', str(opts.depth_lambda)]
     if opts.antialiased:
         cmd += ['--antialiased']
     if opts.absgrad and strategy == 'default':
@@ -740,7 +748,12 @@ def process(args: argparse.Namespace) -> dict:
         if not args.dry_run:
             (data / 'images').symlink_to(images, target_is_directory=True)
             shutil.copytree(model.path, data / 'sparse' / '0')
-        opts = TrainOptions(args.pose_opt, args.depth_loss, args.antialiased, args.absgrad, args.sharp_only, args.eval)
+        opts = TrainOptions(args.pose_opt, args.depth_loss, args.antialiased, args.absgrad, args.sharp_only, args.eval,
+                            args.mono_depth, args.depth_lambda)
+        if opts.mono_depth and not args.dry_run and importlib.util.find_spec('moge') is None:
+            # Старый образ без шага install/moge.sh — учимся без подсказки, а не падаем.
+            report['warnings'].append('MoGe-2 не установлена (install.sh moge) — обучение без подсказки глубины.')
+            opts = dataclasses.replace(opts, mono_depth=False)
         val_file = exclude_file = None
         if (opts.eval or opts.sharp_only) and not args.dry_run:
             names = sorted(f.name for f in images.glob('*.jpg'))
@@ -762,7 +775,7 @@ def process(args: argparse.Namespace) -> dict:
         elif opts.eval or opts.sharp_only:
             val_file = work / 'val-names.txt' if opts.eval else None
             exclude_file = work / 'blurry-names.txt' if opts.sharp_only else None
-        report['train_options'] = {k: v for k, v in opts.__dict__.items() if v}
+        report['train_options'] = {k: v for k, v in opts.__dict__.items() if v not in (False, None)}
         r.run(train_cmd(data, result, preset, args.strategy, not args.no_exposure_fix, opts, val_file, exclude_file), 'train')
         finish('train', t0)
     if args.eval and not args.dry_run:
@@ -844,6 +857,10 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument('--depth-loss', action='store_true', help='подсказка формы по глубине точек COLMAP')
     g.add_argument('--antialiased', action='store_true', help='сглаживание (меньше мерцания)')
     g.add_argument('--absgrad', action='store_true', help='рост гауссиан по абсолютному градиенту (больше деталей)')
+    g.add_argument('--mono-depth', action=argparse.BooleanOptionalAction, default=True,
+                   help='подсказка формы по глубине нейросети MoGe-2 для каждого кадра (по умолчанию включено: '
+                        'на коротком ролике Beaufort Park лучше по всем метрикам, на IMG_2994 без потерь; +3 мин обучения)')
+    g.add_argument('--depth-lambda', type=float, help='вес подсказки глубины (по умолчанию как в gsplat, 0.01)')
     ap.add_argument('--dry-run', action='store_true', help='только показать команды')
     args = ap.parse_args(argv)
 

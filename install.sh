@@ -5,13 +5,13 @@
 #   - на Vast.ai, где Docker внутри машины запрещён, он ставит всё прямо в контейнер (собираем под имеющуюся видеокарту);
 #   - на любом сервере Ubuntu 24.04 с драйвером NVIDIA.
 # Повторный запуск пропускает готовые шаги (метки в /opt/.video2sog-*).
-# Можно выполнить только часть шагов: install.sh apt colmap node gsplat script check (Dockerfile так кеширует слои).
+# Можно выполнить только часть шагов: install.sh apt colmap node gsplat moge script check (Dockerfile так кеширует слои).
 # BUILD_JOBS — сколько файлов компилировать параллельно (на слабой машине — меньше, чтобы хватило памяти).
 #
 # Каждый шаг — отдельный файл install/ШАГ.sh со своими версиями программ: Dockerfile копирует их по одному,
 # поэтому правка лёгкого шага (например, script) не пересобирает тяжёлые (COLMAP, gsplat) — они берутся из кеша.
 # Версии: COLMAP 4.2.1 + ONNX Runtime 1.26.0 (install/colmap.sh), torch 2.9.1 + CUDA 12.8 и gsplat (install/gsplat.sh),
-# Node 22 и splat-transform 3.12.0 (install/node.sh).
+# Node 22 и splat-transform 3.12.0 (install/node.sh), MoGe-2 (install/moge.sh).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,11 +32,11 @@ CUDA_ARCHS="${CUDA_ARCHS:-7.5;8.0;8.6;8.9;9.0}"
 echo "Архитектуры CUDA: $CUDA_ARCHS"
 
 $SUDO mkdir -p /opt
-STEPS=" ${*:-apt colmap node gsplat script check} "
+STEPS=" ${*:-apt colmap node gsplat moge script check} "
 want() { [[ "$STEPS" == *" $1 "* ]]; }
 JOBS="${BUILD_JOBS:-$(nproc)}"
 
-for s in apt colmap node gsplat script check; do
+for s in apt colmap node gsplat moge script check; do
   if want "$s"; then
     # shellcheck source=/dev/null
     source "$HERE/install/$s.sh"

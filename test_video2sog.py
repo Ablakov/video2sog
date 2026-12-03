@@ -21,7 +21,7 @@ class RecipeTest(unittest.TestCase):
 
     def test_every_install_step_is_copied(self):
         steps = sorted(p.name for p in (self.here / 'install').glob('*.sh'))
-        self.assertEqual(steps, ['apt.sh', 'check.sh', 'colmap.sh', 'gsplat.sh', 'node.sh', 'script.sh'])
+        self.assertEqual(steps, ['apt.sh', 'check.sh', 'colmap.sh', 'gsplat.sh', 'moge.sh', 'node.sh', 'script.sh'])
         docker = (self.here / 'Dockerfile').read_text(encoding='utf-8')
         # publish.sh есть только в основном проекте, в публичный репозиторий он не копируется
         publish_sh = self.here / 'publish.sh'
@@ -320,6 +320,46 @@ class QualityTest(unittest.TestCase):
         self.assertEqual(train.split_indices(names, 'train', {'a.jpg'}, {'c.jpg'}), [1, 3])
         self.assertEqual(train.split_indices(names, 'val', {'a.jpg'}, {'c.jpg'}), [0])
 
+    def test_mono_depth_goes_through_wrapper(self):
+        p = v.PRESETS['fast']
+        cmd = v.train_cmd(Path('d'), Path('r'), p, opts=v.TrainOptions(mono_depth=True, depth_lambda=0.1))
+        self.assertIn('--mono-depth', cmd)
+        self.assertLess(cmd.index('--mono-depth'), cmd.index('--'))
+        self.assertIn('--depth_loss', cmd)
+        self.assertEqual(cmd[cmd.index('--depth_lambda') + 1], '0.1')
+        # без глубины вес не передаётся, обёртка не нужна
+        plain = v.train_cmd(Path('d'), Path('r'), p, opts=v.TrainOptions(depth_lambda=0.1))
+        self.assertNotIn('--depth_lambda', plain)
+        self.assertNotIn('--mono-depth', plain)
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'нет numpy (он есть в образе; на машине тестов GitHub — нет)')
+    def test_mono_depth_scale_and_samples(self):
+        import numpy as np
+        import train
+        # кадр 400×200, карта глубины MoGe 100×50: левая половина 2 м, правая 4 м, угол недостоверен
+        depth = np.full((50, 100), 2.0, np.float32)
+        depth[:, 50:] = 4.0
+        depth[:5, :5] = np.nan
+        small = train.shrink(depth, max_side=50)
+        self.assertEqual(small.shape, (25, 50))
+        self.assertTrue(np.isnan(small[0, 0]))
+        # точки COLMAP: в сцене всё вдвое дальше (свой масштаб), одна точка — выброс, одна — вне кадра
+        pts = np.array([[50, 100], [100, 20], [300, 150], [350, 60], [120, 180], [390, 10], [1000, 10]], np.float32)
+        mono = train.lookup(depth, pts, 400, 200)
+        self.assertEqual(list(mono[:2]), [2.0, 2.0])
+        self.assertEqual(mono[2], 4.0)
+        self.assertTrue(np.isnan(mono[-1]))
+        colmap = mono * 2
+        colmap[4] = 100.0
+        self.assertAlmostEqual(train.fit_scale(mono, colmap, min_points=3), 2.0)
+        self.assertIsNone(train.fit_scale(mono[:2], colmap[:2], min_points=3))
+        p, d = train.sample(depth, 500, 400, 200, np.random.default_rng(1))
+        self.assertEqual(p.shape, (500, 2))
+        self.assertTrue(np.isfinite(d).all())
+        self.assertTrue(((p[:, 0] >= 0) & (p[:, 0] < 400) & (p[:, 1] >= 0) & (p[:, 1] < 200)).all())
+        # точка берёт глубину своей половины кадра — выборка согласована с поиском
+        np.testing.assert_array_equal(train.lookup(depth, p, 400, 200), d)
+
     def test_metrics_from_last_eval(self):
         with tempfile.TemporaryDirectory() as tmp:
             stats = Path(tmp) / 'stats'
@@ -352,9 +392,16 @@ class QualityTest(unittest.TestCase):
         self.assertIn('25%', out.getvalue())
 
     def test_sharp_only_can_be_disabled(self):
-        log = self.dry_run_log('--no-sharp-only')
+        log = self.dry_run_log('--no-sharp-only', '--no-mono-depth')
         self.assertNotIn('train.py --trainer', log)
         self.assertNotIn('--exclude-names', log)
+
+    def test_mono_depth_on_by_default(self):
+        log = self.dry_run_log()
+        self.assertIn('--mono-depth', log)
+        self.assertIn('--depth_loss', log)
+        self.assertNotIn('--depth_lambda', log)  # вес — как в gsplat (0.01): 0.1 «взрывал» сцену
+        self.assertNotIn('--mono-depth', self.dry_run_log('--no-mono-depth'))
 
     def test_floater_filter_only_on_gpu(self):
         gpu = v.export_cmd(Path('in.ply'), Path('out.sog'), True, floater_voxel=0.048)

@@ -31,6 +31,8 @@ COPY install/node.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh node
 COPY install/gsplat.sh /tmp/video2sog/install/
 RUN bash /tmp/video2sog/install.sh gsplat && rm -rf /root/.cache/pip
+COPY install/moge.sh /tmp/video2sog/install/
+RUN bash /tmp/video2sog/install.sh moge && rm -rf /root/.cache/pip
 COPY install/script.sh install/check.sh /tmp/video2sog/install/
 COPY video2sog.py deblur.py train.py /tmp/video2sog/
 RUN bash /tmp/video2sog/install.sh script check && rm -rf /tmp/video2sog
