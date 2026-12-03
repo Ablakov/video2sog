@@ -42,6 +42,18 @@ jobs:
           sudo docker image prune --all --force
           df -h /
 
+      # 16 ГБ памяти впритык для компиляции CUDA-кода gsplat: сборка однажды упала с «cannot allocate memory»
+      # через полтора часа. Подкачка 12 ГБ — запас на пики, без замедления обычной сборки.
+      - name: Подкачка 12 ГБ
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - uses: actions/checkout@v4
 
       - name: Имя образа (в ghcr.io — только строчные буквы)
