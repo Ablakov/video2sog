@@ -25,6 +25,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -403,6 +404,8 @@ Vec = list[float]
 FILE_UP = [0.0, -1.0, 0.0]  # «вверх» в файле
 FILE_TO_VIEWER = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]]
 START_COMMENT = 'video2sog_start'
+PATH_COMMENT = 'video2sog_path'
+PATH_MAX_POSES = 240  # маршрут съёмки в комментариях файла: столько положений камеры хватает для плавного облёта
 
 
 def _dot(a: Vec, b: Vec) -> float:
@@ -451,6 +454,14 @@ def euler_for_splat_transform(r: Mat) -> tuple[float, float, float]:
     return (-math.degrees(alpha), -math.degrees(beta), math.degrees(gamma))
 
 
+def viewer_pose(r: Mat, cam: Mat) -> tuple[Vec, Vec]:
+    """Камера gsplat → (положение, точка на 1 единицу впереди) в системе просмотрщика."""
+    to_viewer = mat_mul(FILE_TO_VIEWER, r)
+    pos = mat_vec(to_viewer, [cam[i][3] for i in range(3)])
+    fwd = mat_vec(to_viewer, [cam[i][2] for i in range(3)])
+    return pos, [p + f for p, f in zip(pos, fwd)]
+
+
 def alignment(cam_to_world: list[Mat]) -> tuple[Mat, Vec, Vec]:
     """
     По камерам gsplat (матрицы 4×4 или 3×4 «камера → мир», OpenCV) — поворот gsplat → файл
@@ -459,19 +470,40 @@ def alignment(cam_to_world: list[Mat]) -> tuple[Mat, Vec, Vec]:
     ups = [[-m[i][1] for i in range(3)] for m in cam_to_world]  # −y камеры — «вверх»
     up = _norm([sum(u[i] for u in ups) / len(ups) for i in range(3)])
     r = rotation_between(up, FILE_UP)
-    to_viewer = mat_mul(FILE_TO_VIEWER, r)
-    first = cam_to_world[0]
-    pos = mat_vec(to_viewer, [first[i][3] for i in range(3)])
-    fwd = mat_vec(to_viewer, [first[i][2] for i in range(3)])
-    return r, pos, [p + f for p, f in zip(pos, fwd)]
+    pos, target = viewer_pose(r, cam_to_world[0])
+    return r, pos, target
 
 
 def start_comment(pos: Vec, target: Vec) -> str:
     return START_COMMENT + ' ' + ' '.join(f'{x:.5f}' for x in [*pos, *target])
 
 
-def ply_with_comment(src: Path, dst: Path, comment: str) -> None:
-    """Копия PLY с дополнительной строкой comment в заголовке (splat-transform переносит её в SOG)."""
+def frame_time(name: str, index: int, seconds_per_frame: float) -> float:
+    """Время кадра в видео: отобранные кадры названы по порядку (000001.jpg …) и идут равномерно."""
+    m = re.search(r'(\d+)\D*$', name)
+    number = int(m.group(1)) if m else index + 1
+    return max(0.0, (number - 0.5) * seconds_per_frame)
+
+
+def path_comments(r: Mat, cams: list[tuple[str, Mat]], seconds_per_frame: float,
+                  max_poses: int = PATH_MAX_POSES) -> list[str]:
+    """
+    Маршрут съёмки для облёта в туре: «video2sog_path t x y z tx ty tz» — время кадра в видео (с),
+    положение камеры и точка, куда она смотрит, в системе просмотрщика. Кадры — по времени;
+    если их больше max_poses, берутся равномерно.
+    """
+    timed = sorted((frame_time(n, i, seconds_per_frame), m) for i, (n, m) in enumerate(cams))
+    if len(timed) > max_poses:
+        timed = [timed[round(k * (len(timed) - 1) / (max_poses - 1))] for k in range(max_poses)]
+    out = []
+    for t, cam in timed:
+        pos, target = viewer_pose(r, cam)
+        out.append(f'{PATH_COMMENT} {t:.2f} ' + ' '.join(f'{x:.4f}' for x in [*pos, *target]))
+    return out
+
+
+def ply_with_comment(src: Path, dst: Path, comment: str | list[str]) -> None:
+    """Копия PLY с дополнительными строками comment в заголовке (splat-transform переносит их в SOG)."""
     with open(src, 'rb') as f, open(dst, 'wb') as out:
         first = f.readline()
         if not first.startswith(b'ply'):
@@ -479,17 +511,18 @@ def ply_with_comment(src: Path, dst: Path, comment: str) -> None:
         out.write(first)
         line = f.readline()
         out.write(line)  # format …
-        out.write(f'comment {comment}\n'.encode('ascii'))
+        for c in [comment] if isinstance(comment, str) else comment:
+            out.write(f'comment {c}\n'.encode('ascii'))
         shutil.copyfileobj(f, out, 16 * 1024 * 1024)
 
 
-def camera_poses(data_dir: Path) -> list[Mat]:
-    """Камеры в нормализованных координатах — тем же кодом gsplat, что при обучении."""
+def camera_poses(data_dir: Path) -> list[tuple[str, Mat]]:
+    """Камеры (имя кадра, матрица) в нормализованных координатах — тем же кодом gsplat, что при обучении."""
     sys.path.insert(0, str(Path(TOOLS['trainer']).parent))
     from datasets.colmap import Parser  # пример gsplat; есть только на сервере
 
     p = Parser(data_dir=str(data_dir), factor=1, normalize=True, test_every=1_000_000)
-    return [m.tolist() for m in p.camtoworlds]
+    return [(str(n), m.tolist()) for n, m in zip(p.image_names, p.camtoworlds)]
 
 
 # Палитра цветов SOG при сжатии на процессоре (на видеокарте размер подбирается по точности цвета).
@@ -797,11 +830,14 @@ def process(args: argparse.Namespace) -> dict:
     ply, euler = plys[-1], (-90.0, 0.0, 0.0)
     if not args.dry_run:
         try:
-            rot, pos, target = alignment(camera_poses(data))
+            cams = camera_poses(data)
+            rot, pos, target = alignment([m for _, m in cams])
             euler = euler_for_splat_transform(rot)
             ply = work / 'scene-aligned.ply'
-            ply_with_comment(plys[-1], ply, start_comment(pos, target))
-            report['alignment'] = {'euler': [round(a, 3) for a in euler], 'start': [round(x, 4) for x in pos], 'target': [round(x, 4) for x in target]}
+            path = path_comments(rot, cams, info.duration / max(selected, 1))
+            ply_with_comment(plys[-1], ply, [start_comment(pos, target), *path])
+            report['alignment'] = {'euler': [round(a, 3) for a in euler], 'start': [round(x, 4) for x in pos],
+                                   'target': [round(x, 4) for x in target], 'path_poses': len(path)}
         except Exception as e:  # без камер — прежний поворот, стартовый вид посчитает тур
             report['warnings'].append(f'Не удалось выровнять сцену по камерам ({e}); возможен наклон.')
     voxel = None

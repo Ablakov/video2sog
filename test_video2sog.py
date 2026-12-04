@@ -240,6 +240,19 @@ class AlignmentTest(unittest.TestCase):
         viewer_up = v.mat_vec(v.FILE_TO_VIEWER, v.mat_vec(r, up))
         self.close(viewer_up, [0, 1, 0])
 
+    def test_capture_path(self):
+        # Две камеры из примера выше, сдвинутые по x мира; кадры перепутаны — маршрут идёт по времени.
+        cam = lambda x: [[0, 0, 1, x], [-1, 0, 0, 3.0], [0, -1, 0, 1.5]]
+        r, _, _ = v.alignment([cam(2.0)])
+        lines = v.path_comments(r, [('000003.jpg', cam(4.0)), ('000001.jpg', cam(2.0))], 0.5)
+        self.assertEqual(lines, ['video2sog_path 0.25 -2.0000 1.5000 3.0000 -3.0000 1.5000 3.0000',
+                                 'video2sog_path 1.25 -4.0000 1.5000 3.0000 -5.0000 1.5000 3.0000'])
+        # Длинная съёмка — равномерная выборка, первый и последний кадр сохраняются.
+        many = v.path_comments(r, [(f'{i + 1:06d}.jpg', cam(i)) for i in range(1000)], 0.1, max_poses=50)
+        self.assertEqual(len(many), 50)
+        self.assertTrue(many[0].startswith('video2sog_path 0.05 '))
+        self.assertTrue(many[-1].startswith('video2sog_path 99.95 '))
+
     def test_ply_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / 'a.ply', Path(tmp) / 'b.ply'
@@ -248,6 +261,8 @@ class AlignmentTest(unittest.TestCase):
             data = dst.read_bytes()
             self.assertTrue(data.startswith(b'ply\nformat binary_little_endian 1.0\ncomment video2sog_start 1 2 3 4 5 6\nelement vertex 1'))
             self.assertTrue(data.endswith(b'\x00\x00\x80\x3f'))
+            v.ply_with_comment(src, dst, ['a 1', 'b 2'])
+            self.assertTrue(dst.read_bytes().startswith(b'ply\nformat binary_little_endian 1.0\ncomment a 1\ncomment b 2\nelement'))
 
 
 class QualityTest(unittest.TestCase):
